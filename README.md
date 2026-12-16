@@ -35,7 +35,6 @@ Compared with the original bareiron, **irongingot** targets modern vanilla Minec
 - **Trees and vegetation** - Biome-appropriate trees, flowers, and grass generate in the world
 - **Better terrain** - Improved world generation with better caves, mountains, ore distribution, and dimension-specific terrain
 - **Config file** - Change settings in `server.conf` instead of recompiling
-- **Terminal UI removed** — plain timestamped stdout logging replaced the old terminal escape-code panel
 - **Multithreaded chunk gen** - Chunk generation runs in worker threads
 - **Musl libc support** - Build with `--musl` for ~7MB RAM usage, plus ARM64 musl cross-build support with Zig
 - **Performance fixes** - Various optimizations for chunk streaming, fluid updates, packet handling, and CPU usage
