@@ -320,6 +320,31 @@ uint16_t getItemMaxDamage (uint16_t item) {
     case I_carrot_on_a_stick: return 25;
     case I_warped_fungus_on_a_stick: return 100;
     case I_elytra: return 432;
+    case I_leather_helmet: return 55;
+    case I_leather_chestplate: return 80;
+    case I_leather_leggings: return 75;
+    case I_leather_boots: return 65;
+    case I_golden_helmet: return 77;
+    case I_golden_chestplate: return 112;
+    case I_golden_leggings: return 105;
+    case I_golden_boots: return 91;
+    case I_iron_helmet: return 165;
+    case I_iron_chestplate: return 240;
+    case I_iron_leggings: return 225;
+    case I_iron_boots: return 195;
+    case I_diamond_helmet: return 363;
+    case I_diamond_chestplate: return 528;
+    case I_diamond_leggings: return 495;
+    case I_diamond_boots: return 429;
+    case I_netherite_helmet: return 407;
+    case I_netherite_chestplate: return 592;
+    case I_netherite_leggings: return 555;
+    case I_netherite_boots: return 481;
+    case I_chainmail_helmet: return 165;
+    case I_chainmail_chestplate: return 240;
+    case I_chainmail_leggings: return 225;
+    case I_chainmail_boots: return 195;
+    case I_turtle_helmet: return 275;
     default: return 0;
   }
 }
@@ -665,6 +690,7 @@ void setClientState (int client_fd, int new_state) {
     client_states[i].compression_threshold = 0; // Disabled by default
     client_states[i].connection_generation++;
     fd_set_client(client_fd, i);
+    ensure_packet_sender_worker(i);
     return;
   }
 }
@@ -683,6 +709,369 @@ static inline uint8_t isClientInPlay(int client_fd) {
     }
   }
   return 0;
+}
+
+/* ── Entity network tracking helpers ───────────────────────────────── */
+
+static int projectileEntityId(int slot);
+
+static double getEntityTrackDistSq(void) {
+  double dist = (double)config.view_distance * 16.0;
+  if (dist < 32.0) dist = 32.0;
+  if (dist > 256.0) dist = 256.0;
+  return dist * dist;
+}
+
+static uint16_t mob_net_visible[MAX_MOBS];
+static double mob_net_x[MAX_MOBS], mob_net_y[MAX_MOBS], mob_net_z[MAX_MOBS];
+static uint8_t mob_net_yaw[MAX_MOBS], mob_net_head_yaw[MAX_MOBS];
+
+static uint16_t player_net_valid[MAX_PLAYERS];
+static double player_net_x[MAX_PLAYERS][MAX_PLAYERS];
+static double player_net_y[MAX_PLAYERS][MAX_PLAYERS];
+static double player_net_z[MAX_PLAYERS][MAX_PLAYERS];
+static uint8_t player_net_yaw[MAX_PLAYERS][MAX_PLAYERS];
+static uint8_t player_net_pitch[MAX_PLAYERS][MAX_PLAYERS];
+
+static double proj_net_x[MAX_PROJECTILES], proj_net_y[MAX_PROJECTILES], proj_net_z[MAX_PROJECTILES];
+static uint8_t proj_net_yaw[MAX_PROJECTILES], proj_net_pitch[MAX_PROJECTILES], proj_net_valid[MAX_PROJECTILES];
+
+static double xp_net_x[MAX_XP_ORBS], xp_net_y[MAX_XP_ORBS], xp_net_z[MAX_XP_ORBS];
+
+static double quantizeDelta(double delta) {
+  if (fabs(delta) >= 7.999) return 0.0;
+  return (double)((int16_t)llround(delta * 4096.0)) / 4096.0;
+}
+
+static void mobSendFullSync(int mob_index, int player_index, double x, double y, double z,
+    uint8_t body_yaw, uint8_t head_yaw) {
+  PlayerData *observer = &player_data[player_index];
+  int entity_id = -2 - mob_index;
+  sc_teleportEntity(observer->client_fd, entity_id, x, y, z,
+    body_yaw * 360.0f / 256.0f, 0.0f);
+  sc_setHeadRotation(observer->client_fd, entity_id, head_yaw);
+  mob_net_x[mob_index] = x;
+  mob_net_y[mob_index] = y;
+  mob_net_z[mob_index] = z;
+  mob_net_yaw[mob_index] = body_yaw;
+  mob_net_head_yaw[mob_index] = head_yaw;
+  mob_net_visible[mob_index] |= (uint16_t)(1u << player_index);
+}
+
+static void broadcastMobMovement(int mob_index, double x, double y, double z,
+    uint8_t body_yaw, uint8_t head_yaw, uint8_t moved) {
+  double dx = x - mob_net_x[mob_index];
+  double dy = y - mob_net_y[mob_index];
+  double dz = z - mob_net_z[mob_index];
+  uint8_t can_rel = moved && fabs(dx) < 7.999 && fabs(dy) < 7.999 && fabs(dz) < 7.999;
+  int16_t qdx = 0, qdy = 0, qdz = 0;
+  uint8_t pos_changed = 0;
+  if (moved) {
+    if (can_rel) {
+      qdx = (int16_t)llround(dx * 4096.0);
+      qdy = (int16_t)llround(dy * 4096.0);
+      qdz = (int16_t)llround(dz * 4096.0);
+      pos_changed = (qdx != 0 || qdy != 0 || qdz != 0);
+    } else {
+      pos_changed = 1;
+    }
+  }
+  uint8_t rot_changed = (body_yaw != mob_net_yaw[mob_index]);
+  uint8_t head_changed = (head_yaw != mob_net_head_yaw[mob_index]);
+  if (!pos_changed && !rot_changed && !head_changed) return;
+
+  int entity_id = -2 - mob_index;
+  uint16_t visible = mob_net_visible[mob_index];
+  for (int j = 0; j < MAX_PLAYERS; j++) {
+    if (!(visible & (1u << j))) continue;
+    PlayerData *observer = &player_data[j];
+    if (observer->client_fd == -1) continue;
+    if (observer->flags & 0x20) continue;
+    if (observer->dimension != mob_data[mob_index].dimension) continue;
+    if (!isClientInPlay(observer->client_fd)) continue;
+    if (pos_changed) {
+      if (can_rel) {
+        if (rot_changed) sc_moveEntityPosRot(observer->client_fd, entity_id, qdx, qdy, qdz, body_yaw, 0);
+        else sc_moveEntityPos(observer->client_fd, entity_id, qdx, qdy, qdz);
+      } else {
+        sc_teleportEntity(observer->client_fd, entity_id, x, y, z, body_yaw * 360.0f / 256.0f, 0.0f);
+      }
+    } else if (rot_changed) {
+      sc_updateEntityRotation(observer->client_fd, entity_id, body_yaw, 0);
+    }
+    if (head_changed) sc_setHeadRotation(observer->client_fd, entity_id, head_yaw);
+  }
+  if (pos_changed) {
+    mob_net_x[mob_index] = x;
+    mob_net_y[mob_index] = y;
+    mob_net_z[mob_index] = z;
+  }
+  if (rot_changed) mob_net_yaw[mob_index] = body_yaw;
+  if (head_changed) mob_net_head_yaw[mob_index] = head_yaw;
+}
+
+static void updateMobTracking(void) {
+  double range_sq = getEntityTrackDistSq();
+  for (int i = 0; i < MAX_MOBS; i++) {
+    if (mob_data[i].type == 0) continue;
+    if ((mob_data[i].data & 31) == 0) continue;
+    double mx = mob_data[i].x, my = mob_data[i].y, mz = mob_data[i].z;
+    uint8_t body_yaw = mob_net_yaw[i];
+    uint8_t head_yaw = (mob_data[i].look_timer > 0) ? mob_data[i].look_yaw : body_yaw;
+    for (int j = 0; j < MAX_PLAYERS; j++) {
+      PlayerData *observer = &player_data[j];
+      uint16_t bit = (uint16_t)(1u << j);
+      if (observer->client_fd == -1 || (observer->flags & 0x20) ||
+          observer->dimension != mob_data[i].dimension ||
+          !isClientInPlay(observer->client_fd)) {
+        mob_net_visible[i] &= (uint16_t)~bit;
+        continue;
+      }
+      double dx = (double)observer->x + 0.5 - mx;
+      double dy = (double)observer->y + 1.0 - (my + 0.5);
+      double dz = (double)observer->z + 0.5 - mz;
+      if (dx * dx + dy * dy + dz * dz > range_sq) {
+        mob_net_visible[i] &= (uint16_t)~bit;
+      } else if (!(mob_net_visible[i] & bit)) {
+        mobSendFullSync(i, j, mx, my, mz, body_yaw, head_yaw);
+      }
+    }
+  }
+}
+
+static void playerEntityPos(PlayerData *player, double *x, double *y, double *z) {
+  *x = (double)player->x + (player->x > 0 ? 0.5 : -0.5);
+  *y = (double)player->y;
+  *z = (double)player->z + (player->z > 0 ? 0.5 : -0.5);
+}
+
+static void playerSendAbsolute(int mover_index, int observer_index, double x, double y, double z,
+    float yaw_deg, float pitch_deg, uint8_t yaw_byte, uint8_t pitch_byte) {
+  PlayerData *mover = &player_data[mover_index];
+  PlayerData *observer = &player_data[observer_index];
+  int entity_id = mover->client_fd;
+  sc_teleportEntity(observer->client_fd, entity_id, x, y, z, yaw_deg, pitch_deg);
+  sc_setHeadRotation(observer->client_fd, entity_id, yaw_byte);
+  player_net_x[mover_index][observer_index] = x;
+  player_net_y[mover_index][observer_index] = y;
+  player_net_z[mover_index][observer_index] = z;
+  player_net_yaw[mover_index][observer_index] = yaw_byte;
+  player_net_pitch[mover_index][observer_index] = pitch_byte;
+  player_net_valid[mover_index] |= (uint16_t)(1u << observer_index);
+}
+
+static void playerNetFullSync(int mover_index, int observer_index) {
+  PlayerData *mover = &player_data[mover_index];
+  double x, y, z;
+  playerEntityPos(mover, &x, &y, &z);
+  uint8_t yaw_byte = (uint8_t)mover->yaw;
+  uint8_t pitch_byte = (uint8_t)mover->pitch;
+  float yaw_deg = mover->yaw * 180.0f / 127.0f;
+  float pitch_deg = mover->pitch * 90.0f / 127.0f;
+  playerSendAbsolute(mover_index, observer_index, x, y, z, yaw_deg, pitch_deg, yaw_byte, pitch_byte);
+}
+
+static void resetPlayerNetworkTracking(int player_index) {
+  if (player_index < 0 || player_index >= MAX_PLAYERS) return;
+  uint16_t bit = (uint16_t)(1u << player_index);
+  player_net_valid[player_index] = 0;
+  for (int i = 0; i < MAX_PLAYERS; i++) {
+    player_net_valid[i] &= (uint16_t)~bit;
+    mob_net_visible[i] &= (uint16_t)~bit;
+  }
+}
+
+static void updatePlayerTracking(void) {
+  double range_sq = getEntityTrackDistSq();
+  for (int m = 0; m < MAX_PLAYERS; m++) {
+    PlayerData *mover = &player_data[m];
+    if (mover->client_fd == -1 || (mover->flags & 0x20) || !isClientInPlay(mover->client_fd)) continue;
+    double mx, my, mz;
+    playerEntityPos(mover, &mx, &my, &mz);
+    for (int o = 0; o < MAX_PLAYERS; o++) {
+      if (o == m) continue;
+      PlayerData *observer = &player_data[o];
+      uint16_t bit = (uint16_t)(1u << o);
+      if (observer->client_fd == -1 || (observer->flags & 0x20) ||
+          observer->dimension != mover->dimension || !isClientInPlay(observer->client_fd)) {
+        player_net_valid[m] &= (uint16_t)~bit;
+        continue;
+      }
+      double ox, oy, oz;
+      playerEntityPos(observer, &ox, &oy, &oz);
+      double dx = ox - mx, dy = oy - my, dz = oz - mz;
+      if (dx * dx + dy * dy + dz * dz > range_sq) {
+        player_net_valid[m] &= (uint16_t)~bit;
+      } else if (!(player_net_valid[m] & bit)) {
+        playerNetFullSync(m, o);
+      }
+    }
+  }
+}
+
+void broadcastPlayerMovement(PlayerData *player, double x, double y, double z,
+    float yaw_deg, float pitch_deg, uint8_t rotation_only) {
+  int mover_index = getPlayerIndexByPointer(player);
+  if (mover_index < 0 || player->client_fd == -1) return;
+  int entity_id = player->client_fd;
+  uint8_t yaw_byte = (uint8_t)player->yaw;
+  uint8_t pitch_byte = (uint8_t)player->pitch;
+  double range_sq = getEntityTrackDistSq();
+  for (int i = 0; i < MAX_PLAYERS; i++) {
+    PlayerData *observer = &player_data[i];
+    uint16_t bit = (uint16_t)(1u << i);
+    if (i == mover_index) continue;
+    if (observer->client_fd == -1 || (observer->flags & 0x20)) continue;
+    if (observer->dimension != player->dimension) continue;
+    if (!isClientInPlay(observer->client_fd)) continue;
+    double ox, oy, oz;
+    playerEntityPos(observer, &ox, &oy, &oz);
+    double ddx = ox - x, ddy = oy - y, ddz = oz - z;
+    if (ddx * ddx + ddy * ddy + ddz * ddz > range_sq) {
+      player_net_valid[mover_index] &= (uint16_t)~bit;
+      continue;
+    }
+    if (!(player_net_valid[mover_index] & bit)) {
+      playerSendAbsolute(mover_index, i, x, y, z, yaw_deg, pitch_deg, yaw_byte, pitch_byte);
+      continue;
+    }
+    if (rotation_only) {
+      if (yaw_byte != player_net_yaw[mover_index][i] || pitch_byte != player_net_pitch[mover_index][i]) {
+        sc_updateEntityRotation(observer->client_fd, entity_id, yaw_byte, pitch_byte);
+        if (yaw_byte != player_net_yaw[mover_index][i])
+          sc_setHeadRotation(observer->client_fd, entity_id, yaw_byte);
+        player_net_yaw[mover_index][i] = yaw_byte;
+        player_net_pitch[mover_index][i] = pitch_byte;
+      }
+      continue;
+    }
+    double dx = x - player_net_x[mover_index][i];
+    double dy = y - player_net_y[mover_index][i];
+    double dz = z - player_net_z[mover_index][i];
+    uint8_t rot_changed = (yaw_byte != player_net_yaw[mover_index][i] ||
+                           pitch_byte != player_net_pitch[mover_index][i]);
+    if (fabs(dx) < 7.999 && fabs(dy) < 7.999 && fabs(dz) < 7.999) {
+      int16_t qdx = (int16_t)llround(dx * 4096.0);
+      int16_t qdy = (int16_t)llround(dy * 4096.0);
+      int16_t qdz = (int16_t)llround(dz * 4096.0);
+      uint8_t pos_changed = (qdx != 0 || qdy != 0 || qdz != 0);
+      if (pos_changed) {
+        if (rot_changed) sc_moveEntityPosRot(observer->client_fd, entity_id, qdx, qdy, qdz, yaw_byte, pitch_byte);
+        else sc_moveEntityPos(observer->client_fd, entity_id, qdx, qdy, qdz);
+        player_net_x[mover_index][i] += (double)qdx / 4096.0;
+        player_net_y[mover_index][i] += (double)qdy / 4096.0;
+        player_net_z[mover_index][i] += (double)qdz / 4096.0;
+      } else if (rot_changed) {
+        sc_updateEntityRotation(observer->client_fd, entity_id, yaw_byte, pitch_byte);
+      }
+      if (rot_changed) {
+        if (yaw_byte != player_net_yaw[mover_index][i])
+          sc_setHeadRotation(observer->client_fd, entity_id, yaw_byte);
+        player_net_yaw[mover_index][i] = yaw_byte;
+        player_net_pitch[mover_index][i] = pitch_byte;
+      }
+    } else {
+      playerSendAbsolute(mover_index, i, x, y, z, yaw_deg, pitch_deg, yaw_byte, pitch_byte);
+    }
+  }
+}
+
+static void resetProjectileNetTracking(int slot, double x, double y, double z) {
+  proj_net_x[slot] = x;
+  proj_net_y[slot] = y;
+  proj_net_z[slot] = z;
+  proj_net_yaw[slot] = 0;
+  proj_net_pitch[slot] = 0;
+  proj_net_valid[slot] = 0;
+}
+
+static void broadcastProjectileMovement(int slot, ProjectileData *p, uint8_t yaw_byte, uint8_t pitch_byte) {
+  double dx = p->x - proj_net_x[slot];
+  double dy = p->y - proj_net_y[slot];
+  double dz = p->z - proj_net_z[slot];
+  uint8_t can_rel = fabs(dx) < 7.999 && fabs(dy) < 7.999 && fabs(dz) < 7.999;
+  int16_t qdx = 0, qdy = 0, qdz = 0;
+  uint8_t pos_changed = 0;
+  if (can_rel) {
+    qdx = (int16_t)llround(dx * 4096.0);
+    qdy = (int16_t)llround(dy * 4096.0);
+    qdz = (int16_t)llround(dz * 4096.0);
+    pos_changed = (qdx != 0 || qdy != 0 || qdz != 0);
+  } else {
+    pos_changed = 1;
+  }
+  uint8_t rot_changed = !proj_net_valid[slot] ||
+    yaw_byte != proj_net_yaw[slot] || pitch_byte != proj_net_pitch[slot];
+  if (!pos_changed && !rot_changed) {
+    proj_net_valid[slot] = 1;
+    return;
+  }
+  int entity_id = projectileEntityId(slot);
+  float yaw_deg = yaw_byte * 360.0f / 256.0f;
+  float pitch_deg = pitch_byte * 360.0f / 256.0f;
+  for (int j = 0; j < MAX_PLAYERS; j++) {
+    if (player_data[j].client_fd == -1) continue;
+    if (player_data[j].dimension != p->dimension) continue;
+    if (!isClientInPlay(player_data[j].client_fd)) continue;
+    if (pos_changed) {
+      if (can_rel) {
+        if (rot_changed) sc_moveEntityPosRot(player_data[j].client_fd, entity_id, qdx, qdy, qdz, yaw_byte, pitch_byte);
+        else sc_moveEntityPos(player_data[j].client_fd, entity_id, qdx, qdy, qdz);
+      } else {
+        sc_teleportEntity(player_data[j].client_fd, entity_id, p->x, p->y, p->z, yaw_deg, pitch_deg);
+      }
+    } else if (rot_changed) {
+      sc_updateEntityRotation(player_data[j].client_fd, entity_id, yaw_byte, pitch_byte);
+    }
+  }
+  if (pos_changed) {
+    if (can_rel) {
+      proj_net_x[slot] += (double)qdx / 4096.0;
+      proj_net_y[slot] += (double)qdy / 4096.0;
+      proj_net_z[slot] += (double)qdz / 4096.0;
+    } else {
+      proj_net_x[slot] = p->x;
+      proj_net_y[slot] = p->y;
+      proj_net_z[slot] = p->z;
+    }
+  }
+  proj_net_yaw[slot] = yaw_byte;
+  proj_net_pitch[slot] = pitch_byte;
+  proj_net_valid[slot] = 1;
+}
+
+static void broadcastXpOrbPosition(int index) {
+  XpOrbData *orb = &xp_orb_data[index];
+  double dx = orb->x - xp_net_x[index];
+  double dy = orb->y - xp_net_y[index];
+  double dz = orb->z - xp_net_z[index];
+  if (fabs(dx) < 7.999 && fabs(dy) < 7.999 && fabs(dz) < 7.999) {
+    int16_t qdx = (int16_t)llround(dx * 4096.0);
+    int16_t qdy = (int16_t)llround(dy * 4096.0);
+    int16_t qdz = (int16_t)llround(dz * 4096.0);
+    if (qdx == 0 && qdy == 0 && qdz == 0) return;
+    int entity_id = XP_ORB_ENTITY_ID_BASE - index;
+    for (int j = 0; j < MAX_PLAYERS; j++) {
+      if (player_data[j].client_fd == -1) continue;
+      if (player_data[j].dimension != orb->dimension) continue;
+      if (!isClientInPlay(player_data[j].client_fd)) continue;
+      sc_moveEntityPos(player_data[j].client_fd, entity_id, qdx, qdy, qdz);
+    }
+    xp_net_x[index] += (double)qdx / 4096.0;
+    xp_net_y[index] += (double)qdy / 4096.0;
+    xp_net_z[index] += (double)qdz / 4096.0;
+  } else {
+    int entity_id = XP_ORB_ENTITY_ID_BASE - index;
+    for (int j = 0; j < MAX_PLAYERS; j++) {
+      if (player_data[j].client_fd == -1) continue;
+      if (player_data[j].dimension != orb->dimension) continue;
+      if (!isClientInPlay(player_data[j].client_fd)) continue;
+      sc_teleportEntity(player_data[j].client_fd, entity_id, orb->x, orb->y, orb->z, 0.0f, 0.0f);
+    }
+    xp_net_x[index] = orb->x;
+    xp_net_y[index] = orb->y;
+    xp_net_z[index] = orb->z;
+  }
 }
 
 int getClientState (int client_fd) {
@@ -786,10 +1175,7 @@ void resetPlayerData (PlayerData *player) {
       player->craft_damage[i] = 0;
       player->craft_uid[i] = 0;
     }
-    for (int i = 0; i < 27; i ++) {
-      player->ender_chest_items[i] = 0;
-      player->ender_chest_count[i] = 0;
-    }
+    // Ender chest contents persist across death in vanilla.
   }
   // Always clear cursor on respawn
   player->flagval_16 = 0;
@@ -798,10 +1184,12 @@ void resetPlayerData (PlayerData *player) {
   player->cursor_uid = 0;
   player->flags &= ~0x80;
   player->last_attack_time = 0;
-  // Initialize XP
-  player->xp_total = 0;
-  player->xp_level = 0;
-  player->xp_progress = 0.0f;
+  // keepInventory preserves XP across death.
+  if (!config.keep_inventory) {
+    player->xp_total = 0;
+    player->xp_level = 0;
+    player->xp_progress = 0.0f;
+  }
 }
 
 void resetPlayerAppearance (int player_index) {
@@ -961,6 +1349,7 @@ void handlePlayerDisconnect (int client_fd) {
     // Mark the player as being offline
     player_data[i].client_fd = -1;
     fd_set_player(client_fd, -1);
+    resetPlayerNetworkTracking(i);
     player_bow_draw_start[i] = 0;
     player_bow_last_use_tick[i] = 0;
     player_noclip[i] = 0;
@@ -1007,6 +1396,8 @@ void handlePlayerDisconnect (int client_fd) {
 
 // Marks a client as connected and broadcasts their data to other players
 void handlePlayerJoin (PlayerData* player) {
+  int join_index = getPlayerIndexByPointer(player);
+  if (join_index >= 0) resetPlayerNetworkTracking(join_index);
 
   // Send recipe book data to the joining player
   sc_declareRecipes(player->client_fd);
@@ -1450,11 +1841,18 @@ void broadcastMobSound (int entity_id, int sound_id, int category, float volume,
   if (mob_index < 0 || mob_index >= MAX_MOBS) return;
   MobData *mob = &mob_data[mob_index];
 
+  double range = (double)volume * 16.0;
+  if (range < 24.0) range = 24.0;
+  double range_sq = range * range;
   for (int i = 0; i < MAX_PLAYERS; i ++) {
     int client_fd = player_data[i].client_fd;
     if (client_fd == -1) continue;
     if (player_data[i].dimension != mob->dimension) continue;
     if (!isClientInPlay(client_fd)) continue;
+    double dx = (double)player_data[i].x + 0.5 - mob->x;
+    double dy = (double)player_data[i].y + 1.0 - (mob->y + 0.5);
+    double dz = (double)player_data[i].z + 0.5 - mob->z;
+    if (dx * dx + dy * dy + dz * dz > range_sq) continue;
 
     sc_soundEntity(client_fd, sound_id, category, entity_id, volume, pitch);
   }
@@ -1554,7 +1952,7 @@ void broadcastMobMetadata (int client_fd, int entity_id) {
 
       // Determine villager biome type from the chunk biome
       uint8_t biome_type = 2; // default: plains
-      uint8_t chunk_biome = getChunkBiome(div_floor((int)mob->x, 32), div_floor((int)mob->z, 32));
+      uint8_t chunk_biome = getChunkBiome(div_floor((int)mob->x, 16), div_floor((int)mob->z, 16));
       if (chunk_biome == W_desert) biome_type = 0;
       else if (chunk_biome == W_jungle) biome_type = 1;
       else if (chunk_biome == W_savanna) biome_type = 3;
@@ -1627,7 +2025,7 @@ void broadcastMobMetadata (int client_fd, int entity_id) {
   free(metadata);
 }
 
-#define BLOCK_LOOKUP_CACHE_SIZE 4096
+#define BLOCK_LOOKUP_CACHE_SIZE 1024
 
 typedef struct {
   short x;
@@ -1931,13 +2329,41 @@ void failBlockChange (short x, int16_t y, short z, uint16_t block) {
 
 }
 
+uint8_t getOrInferNetherPortalAxis(short x, uint8_t y, short z, uint8_t dimension) {
+  if (special_block_get_block(x, y, z, dimension) == B_nether_portal) {
+    return (uint8_t)(special_block_get_state(x, y, z, dimension) & 1);
+  }
+  uint16_t px1 = getBlockAt2((short)(x - 1), y, z, dimension);
+  uint16_t px2 = getBlockAt2((short)(x + 1), y, z, dimension);
+  uint16_t pz1 = getBlockAt2(x, y, (short)(z - 1), dimension);
+  uint16_t pz2 = getBlockAt2(x, y, (short)(z + 1), dimension);
+  int xp = (px1 == B_nether_portal || px2 == B_nether_portal);
+  int zp = (pz1 == B_nether_portal || pz2 == B_nether_portal);
+  int xf = (px1 == B_obsidian || px2 == B_obsidian);
+  int zf = (pz1 == B_obsidian || pz2 == B_obsidian);
+  uint8_t axis_z = 0;
+  if (xp != zp) axis_z = zp ? 1 : 0;
+  else if (xf != zf) axis_z = zf ? 1 : 0;
+  special_block_set_state(x, y, z, dimension, B_nether_portal, portal_encode_state(axis_z));
+  return axis_z;
+}
+
 uint8_t makeBlockChange (short x, int16_t y, short z, uint16_t block, uint8_t dimension) {
 
   // Transmit block update to all in-game clients
+  uint16_t portal_state_id = 0;
+  if (block == B_nether_portal) {
+    uint8_t axis_z = getOrInferNetherPortalAxis(x, (uint8_t)y, z, dimension);
+    portal_state_id = get_nether_portal_state_id(axis_z);
+  }
   for (int i = 0; i < MAX_PLAYERS; i ++) {
     if (player_data[i].client_fd == -1) continue;
     if (player_data[i].flags & 0x20) continue;
-    sc_blockUpdate(player_data[i].client_fd, x, y, z, block);
+    if (block == B_nether_portal) {
+      sc_blockUpdateState(player_data[i].client_fd, x, y, z, portal_state_id);
+    } else {
+      sc_blockUpdate(player_data[i].client_fd, x, y, z, block);
+    }
   }
 
   // Calculate terrain at these coordinates and compare it to the input block.
@@ -1950,7 +2376,7 @@ uint8_t makeBlockChange (short x, int16_t y, short z, uint16_t block, uint8_t di
   if (x % CHUNK_SIZE < 0) anchor.x --;
   if (z % CHUNK_SIZE < 0) anchor.z --;
   anchor.hash = getChunkHash(anchor.x, anchor.z);
-  anchor.biome = getChunkBiome(anchor.x, anchor.z);
+  anchor.biome = getChunkBiome((short)div_floor(x, 16), (short)div_floor(z, 16));
 
   // base-terrain comparison is meaningless for the nether (getTerrainAt returns overworld)
   uint8_t is_base_block = (dimension != DIMENSION_NETHER) && (block == getTerrainAt(x, y, z, anchor));
@@ -1960,7 +2386,9 @@ uint8_t makeBlockChange (short x, int16_t y, short z, uint16_t block, uint8_t di
   // Helper macro to clear old special block entries at a position
   #define CLEAR_OLD_SPECIAL_ENTRIES(idx) \
     do { \
-      if (block_changes[idx].block == B_chest || block_changes[idx].block == B_barrel) { \
+      if (block_changes[idx].block == B_chest) { \
+        for (int j = 1; j < 16 && (idx) + j < block_changes_count; j++) block_changes[(idx) + j].block = 0xFF; \
+      } else if (block_changes[idx].block == B_barrel) { \
         for (int j = 1; j < 15 && (idx) + j < block_changes_count; j++) block_changes[(idx) + j].block = 0xFF; \
       } else if (is_door_block(block_changes[idx].block)) { \
         if ((idx) + 1 < block_changes_count) block_changes[(idx) + 1].block = 0xFF; \
@@ -1991,6 +2419,9 @@ uint8_t makeBlockChange (short x, int16_t y, short z, uint16_t block, uint8_t di
       block_changes[i].dimension == dimension
     ) {
       // Clear any old special block state entries
+      if (block_changes[i].block == B_nether_portal && block != B_nether_portal) {
+        special_block_clear(x, y, z, dimension);
+      }
       CLEAR_OLD_SPECIAL_ENTRIES(i);
 
       if ((block == B_chest || block == B_barrel) && block_changes[i].block != block) {
@@ -2066,7 +2497,8 @@ uint8_t makeBlockChange (short x, int16_t y, short z, uint16_t block, uint8_t di
 
   // Determine how many block_changes entries this block needs
   int slots_needed = 1;
-  if (block == B_chest || block == B_barrel) slots_needed = 15;
+  if (block == B_chest) slots_needed = 16;
+  else if (block == B_barrel) slots_needed = 15;
   else if (block == B_ender_chest) slots_needed = 2;
   #ifdef ALLOW_DOORS
   else if (is_door_block(block)) slots_needed = 3;
@@ -2690,6 +3122,18 @@ uint8_t isReplaceableBlock (uint16_t block) {
   );
 }
 
+static uint8_t isFluidReplaceableBlock (uint16_t block) {
+  if (isReplaceableBlock(block)) return 1;
+  if (block == B_fern || block == B_moss_carpet || block == B_dead_bush ||
+      block == B_bush || block == B_lily_pad || block == B_seagrass) return 1;
+  if (block == B_dandelion || block == B_torchflower || block == B_poppy ||
+      block == B_blue_orchid || block == B_allium || block == B_azure_bluet ||
+      block == B_red_tulip || block == B_orange_tulip || block == B_white_tulip ||
+      block == B_pink_tulip || block == B_oxeye_daisy || block == B_cornflower ||
+      block == B_wither_rose || block == B_lily_of_the_valley) return 1;
+  return 0;
+}
+
 uint8_t isReplaceableFluid (uint16_t block, uint8_t level, uint16_t fluid) {
   if (block >= fluid && block - fluid < 8) {
     return block - fluid > level;
@@ -2828,7 +3272,8 @@ uint8_t isDoorItem (uint16_t item) {
     item == I_cherry_door ||
     item == I_dark_oak_door ||
     item == I_pale_oak_door ||
-    item == I_mangrove_door
+    item == I_mangrove_door ||
+    item == I_bamboo_door
   );
 }
 uint16_t getDoorItemFromBlock (uint16_t block) {
@@ -2842,6 +3287,7 @@ uint16_t getDoorItemFromBlock (uint16_t block) {
     case B_dark_oak_door: return I_dark_oak_door;
     case B_pale_oak_door: return I_pale_oak_door;
     case B_mangrove_door: return I_mangrove_door;
+    case B_bamboo_door: return I_bamboo_door;
     default: return 0;
   }
 }
@@ -2856,6 +3302,7 @@ uint8_t getDoorBlockFromItem (uint16_t item) {
     case I_dark_oak_door: return B_dark_oak_door;
     case I_pale_oak_door: return B_pale_oak_door;
     case I_mangrove_door: return B_mangrove_door;
+    case I_bamboo_door: return B_bamboo_door;
     default: return 0;
   }
 }
@@ -2924,21 +3371,26 @@ uint8_t getItemDefensePoints (uint16_t item) {
 
   switch (item) {
     case I_leather_helmet: return 1;
+    case I_chainmail_helmet: return 2;
     case I_golden_helmet: return 2;
     case I_iron_helmet: return 2;
+    case I_turtle_helmet: return 2;
     case I_diamond_helmet: // Same as netherite
     case I_netherite_helmet: return 3;
     case I_leather_chestplate: return 3;
+    case I_chainmail_chestplate: return 5;
     case I_golden_chestplate: return 5;
     case I_iron_chestplate: return 6;
     case I_diamond_chestplate: // Same as netherite
     case I_netherite_chestplate: return 8;
     case I_leather_leggings: return 2;
+    case I_chainmail_leggings: return 4;
     case I_golden_leggings: return 3;
     case I_iron_leggings: return 5;
     case I_diamond_leggings: // Same as netherite
     case I_netherite_leggings: return 6;
     case I_leather_boots: return 1;
+    case I_chainmail_boots: return 1;
     case I_golden_boots: return 1;
     case I_iron_boots: return 2;
     case I_diamond_boots: // Same as netherite
@@ -2969,24 +3421,29 @@ uint8_t getArmorItemSlot (uint16_t item) {
 
     switch (item) {
     case I_leather_helmet:
+    case I_chainmail_helmet:
     case I_golden_helmet:
     case I_iron_helmet:
+    case I_turtle_helmet:
     case I_diamond_helmet:
     case I_netherite_helmet:
       return 39;
     case I_leather_chestplate:
+    case I_chainmail_chestplate:
     case I_golden_chestplate:
     case I_iron_chestplate:
     case I_diamond_chestplate:
     case I_netherite_chestplate:
       return 38;
     case I_leather_leggings:
+    case I_chainmail_leggings:
     case I_golden_leggings:
     case I_iron_leggings:
     case I_diamond_leggings:
     case I_netherite_leggings:
       return 37;
     case I_leather_boots:
+    case I_chainmail_boots:
     case I_golden_boots:
     case I_iron_boots:
     case I_diamond_boots:
@@ -3076,92 +3533,238 @@ uint8_t handlePlayerEating (PlayerData *player, uint8_t just_check) {
   return true;
 }
 
-static void enqueueFluidUpdate (short x, int16_t y, short z, uint16_t fluid, uint16_t block);
+#define FLUID_WATER_MAX_LEVEL 7
+#define FLUID_LAVA_MAX_LEVEL 3
 
-void handleFluidMovement (short x, int16_t y, short z, uint16_t fluid, uint16_t block) {
+static void enqueueFluidUpdate (short x, int16_t y, short z, uint8_t dimension, uint16_t fluid, uint16_t block);
+void checkFluidUpdate (short x, int16_t y, short z, uint16_t block, uint8_t dimension);
 
-  // Skip stale entries — the block has already been changed by a prior update
-  if (getBlockAt(x, y, z) != block) return;
+static uint16_t fluidBaseForBlock (uint16_t block) {
+  if (block >= B_water && block < B_water + 8) return B_water;
+  if (block >= B_lava && block < B_lava + 4) return B_lava;
+  return 0;
+}
 
-  uint8_t level = block - fluid;
-
-  uint16_t adjacent[4] = {
-    getBlockAt(x + 1, y, z),
-    getBlockAt(x - 1, y, z),
-    getBlockAt(x, y, z + 1),
-    getBlockAt(x, y, z - 1)
+static void enqueueNeighborFluids (short x, int16_t y, short z, uint8_t dimension) {
+  static const int8_t offsets[6][3] = {
+    { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 },
+    { 0, -1, 0 }, { 0, 0, 1 }, { 0, 0, -1 }
   };
+  for (int i = 0; i < 6; i++) {
+    int ny = (int)y + offsets[i][1];
+    if (ny < 0 || ny > 319) continue;
+    short nx = (short)((int)x + offsets[i][0]);
+    short nz = (short)((int)z + offsets[i][2]);
+    checkFluidUpdate(nx, (int16_t)ny, nz, getBlockAt2(nx, (int16_t)ny, nz, dimension), dimension);
+  }
+}
 
-  // Handle maintaining connections to a fluid source
-  if (level != 0) {
-    uint8_t connected = false;
-    for (int i = 0; i < 4; i ++) {
-      if (adjacent[i] == block - 1) {
-        connected = true;
-        break;
+// Handles vanilla fluid mixing rules.
+// Returns 1 if the current block was replaced and processing should stop.
+static uint8_t applyFluidMixReactions (short x, int16_t y, short z, uint8_t dimension, uint16_t fluid, uint8_t level) {
+  static const int8_t dxz[4][2] = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } };
+
+  if (fluid == B_water) {
+    // Water directly below lava: lava flows down into water -> water turns to stone.
+    if (y + 1 <= 319) {
+      uint16_t above = getBlockAt2(x, y + 1, z, dimension);
+      if (above >= B_lava && above < B_lava + 4) {
+        makeBlockChange(x, y, z, B_stone, dimension);
+        enqueueNeighborFluids(x, y, z, dimension);
+        return 1;
       }
     }
-    if (!connected) {
-      makeBlockChange(x, y, z, B_air, DIMENSION_OVERWORLD);
-      checkFluidUpdate(x + 1, y, z, adjacent[0]);
-      checkFluidUpdate(x - 1, y, z, adjacent[1]);
-      checkFluidUpdate(x, y, z + 1, adjacent[2]);
-      checkFluidUpdate(x, y, z - 1, adjacent[3]);
+    // Water above or beside a lava source turns the lava source to obsidian.
+    // Water touching flowing lava turns the flowing lava into cobblestone.
+    for (int i = 0; i < 5; i++) {
+      int nx = x, nz = z;
+      int ny = y;
+      if (i == 4) {
+        ny = (int)y - 1;
+        if (ny < 0) continue;
+      } else {
+        nx = (int)x + dxz[i][0];
+        nz = (int)z + dxz[i][1];
+      }
+      uint16_t nb = getBlockAt2((short)nx, (int16_t)ny, (short)nz, dimension);
+      if (nb == B_lava) {
+        makeBlockChange((short)nx, (int16_t)ny, (short)nz, B_obsidian, dimension);
+        enqueueNeighborFluids((short)nx, (int16_t)ny, (short)nz, dimension);
+      } else if (nb > B_lava && nb < B_lava + 4) {
+        makeBlockChange((short)nx, (int16_t)ny, (short)nz, B_cobblestone, dimension);
+        enqueueNeighborFluids((short)nx, (int16_t)ny, (short)nz, dimension);
+      }
+    }
+    return 0;
+  }
+
+  // Lava reactions
+  if (level == 0) {
+    // Water contacting a lava source from above or the side turns it to obsidian.
+    if (y + 1 <= 319 && isWaterBlock(getBlockAt2(x, y + 1, z, dimension))) {
+      makeBlockChange(x, y, z, B_obsidian, dimension);
+      enqueueNeighborFluids(x, y, z, dimension);
+      return 1;
+    }
+    for (int i = 0; i < 4; i++) {
+      short nx = (short)((int)x + dxz[i][0]);
+      short nz = (short)((int)z + dxz[i][1]);
+      if (isWaterBlock(getBlockAt2(nx, y, nz, dimension))) {
+        makeBlockChange(x, y, z, B_obsidian, dimension);
+        enqueueNeighborFluids(x, y, z, dimension);
+        return 1;
+      }
+    }
+  } else {
+    // Flowing lava touching water in any direction except downward -> cobblestone.
+    if (y + 1 <= 319 && isWaterBlock(getBlockAt2(x, y + 1, z, dimension))) {
+      makeBlockChange(x, y, z, B_cobblestone, dimension);
+      enqueueNeighborFluids(x, y, z, dimension);
+      return 1;
+    }
+    for (int i = 0; i < 4; i++) {
+      short nx = (short)((int)x + dxz[i][0]);
+      short nz = (short)((int)z + dxz[i][1]);
+      if (isWaterBlock(getBlockAt2(nx, y, nz, dimension))) {
+        makeBlockChange(x, y, z, B_cobblestone, dimension);
+        enqueueNeighborFluids(x, y, z, dimension);
+        return 1;
+      }
+    }
+  }
+
+  return 0;
+}
+
+void handleFluidMovement (short x, int16_t y, short z, uint8_t dimension, uint16_t fluid, uint16_t block) {
+  if (y < 0 || y > 319) return;
+
+  // Skip stale entries — the block has already been changed by a prior update
+  if (getBlockAt2(x, y, z, dimension) != block) return;
+  if (fluid != fluidBaseForBlock(block)) return;
+
+  uint8_t level = (uint8_t)(block - fluid);
+  uint8_t max_level = (fluid == B_lava) ? FLUID_LAVA_MAX_LEVEL : FLUID_WATER_MAX_LEVEL;
+  if (level > max_level) return;
+
+  // Fluid mixing (obsidian / cobblestone / stone)
+  if (applyFluidMixReactions(x, y, z, dimension, fluid, level)) return;
+
+  static const int8_t dxz[4][2] = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } };
+
+  // Flowing fluid must be sustained by an adjacent same-fluid block or fluid above.
+  if (level != 0) {
+    uint8_t required = 255;
+    if (y + 1 <= 319) {
+      uint16_t above = getBlockAt2(x, y + 1, z, dimension);
+      if (fluidBaseForBlock(above) == fluid) required = 1;
+    }
+    int adjacent_sources = 0;
+    for (int i = 0; i < 4; i++) {
+      short nx = (short)((int)x + dxz[i][0]);
+      short nz = (short)((int)z + dxz[i][1]);
+      uint16_t nb = getBlockAt2(nx, y, nz, dimension);
+      if (fluidBaseForBlock(nb) == fluid) {
+        uint8_t nl = (uint8_t)(nb - fluid);
+        if (nl == 0) adjacent_sources++;
+        uint8_t cand = (uint8_t)(nl + 1);
+        if (cand < required) required = cand;
+      }
+    }
+
+    // Infinite water source: 2+ adjacent horizontal sources with a solid block below.
+    if (fluid == B_water && adjacent_sources >= 2 && y > 0) {
+      uint16_t below = getBlockAt2(x, y - 1, z, dimension);
+      if (!isReplaceableBlock(below) && fluidBaseForBlock(below) == 0) {
+        required = 0;
+      }
+    }
+
+    if (required == 0) {
+      makeBlockChange(x, y, z, fluid, dimension);
+      level = 0;
+      block = fluid;
+      enqueueNeighborFluids(x, y, z, dimension);
+    } else if (required == 255 || required > max_level) {
+      // No supply: the flowing block dries up.
+      makeBlockChange(x, y, z, B_air, dimension);
+      enqueueNeighborFluids(x, y, z, dimension);
+      return;
+    } else if (required != level) {
+      block = (uint16_t)(fluid + required);
+      level = required;
+      makeBlockChange(x, y, z, block, dimension);
+      enqueueNeighborFluids(x, y, z, dimension);
+    }
+  }
+
+  // Prefer flowing downward.
+  if (y > 0) {
+    uint16_t below = getBlockAt2(x, y - 1, z, dimension);
+    if (fluid == B_lava && isWaterBlock(below)) {
+      // Lava flowing downward onto water turns the water to stone.
+      makeBlockChange(x, y - 1, z, B_stone, dimension);
+      enqueueNeighborFluids(x, y - 1, z, dimension);
+      below = B_stone;
+    }
+    uint16_t below_fluid = fluidBaseForBlock(below);
+    if (below_fluid == fluid) {
+      uint8_t below_level = (uint8_t)(below - fluid);
+      if (below_level != 0) {
+        uint16_t new_block = (below_level > 1) ? (uint16_t)(fluid + 1) : below;
+        if (new_block != below) {
+          makeBlockChange(x, y - 1, z, new_block, dimension);
+          enqueueFluidUpdate(x, y - 1, z, dimension, fluid, new_block);
+        }
+      }
+      return;
+    } else if (below_fluid == 0 && isFluidReplaceableBlock(below)) {
+      uint16_t new_block = (uint16_t)(fluid + 1);
+      makeBlockChange(x, y - 1, z, new_block, dimension);
+      enqueueFluidUpdate(x, y - 1, z, dimension, fluid, new_block);
       return;
     }
   }
 
-  // Infinite water source: flowing water with 2+ adjacent source blocks becomes a source
-  if (fluid == B_water && level != 0) {
-    uint8_t source_count = 0;
-    for (int i = 0; i < 4; i++) {
-      if (adjacent[i] == fluid) source_count++;
+  if (level >= max_level) return;
+  uint16_t new_block = (uint16_t)(fluid + level + 1);
+
+  for (int i = 0; i < 4; i++) {
+    short nx = (short)((int)x + dxz[i][0]);
+    short nz = (short)((int)z + dxz[i][1]);
+    uint16_t nb = getBlockAt2(nx, y, nz, dimension);
+    uint16_t nb_fluid = fluidBaseForBlock(nb);
+    if (nb_fluid == fluid) {
+      uint8_t nb_level = (uint8_t)(nb - fluid);
+      if (nb_level > (uint8_t)(level + 1)) {
+        makeBlockChange(nx, y, nz, new_block, dimension);
+        enqueueFluidUpdate(nx, y, nz, dimension, fluid, new_block);
+      }
+      continue;
     }
-    if (source_count >= 2) {
-      makeBlockChange(x, y, z, fluid, DIMENSION_OVERWORLD);
-      level = 0;
-      block = fluid;
+    if (nb_fluid == 0 && isFluidReplaceableBlock(nb)) {
+      makeBlockChange(nx, y, nz, new_block, dimension);
+      enqueueFluidUpdate(nx, y, nz, dimension, fluid, new_block);
+      continue;
     }
-  }
-
-  // Check if water should flow down, prioritize that over lateral flow
-  uint16_t block_below = getBlockAt(x, y - 1, z);
-  if (isReplaceableBlock(block_below)) {
-    makeBlockChange(x, y - 1, z, fluid, DIMENSION_OVERWORLD);
-    enqueueFluidUpdate(x, y - 1, z, fluid, fluid);
-    return;
-  }
-
-  // Stop flowing laterally at the maximum level
-  if (level == 3 && fluid == B_lava) return;
-  if (level == 7) return;
-
-  // Handle lateral water flow, increasing level by 1
-  if (isReplaceableFluid(adjacent[0], level, fluid)) {
-    makeBlockChange(x + 1, y, z, block + 1, DIMENSION_OVERWORLD);
-    enqueueFluidUpdate(x + 1, y, z, fluid, block + 1);
-  }
-  if (isReplaceableFluid(adjacent[1], level, fluid)) {
-    makeBlockChange(x - 1, y, z, block + 1, DIMENSION_OVERWORLD);
-    enqueueFluidUpdate(x - 1, y, z, fluid, block + 1);
-  }
-  if (isReplaceableFluid(adjacent[2], level, fluid)) {
-    makeBlockChange(x, y, z + 1, block + 1, DIMENSION_OVERWORLD);
-    enqueueFluidUpdate(x, y, z + 1, fluid, block + 1);
-  }
-  if (isReplaceableFluid(adjacent[3], level, fluid)) {
-    makeBlockChange(x, y, z - 1, block + 1, DIMENSION_OVERWORLD);
-    enqueueFluidUpdate(x, y, z - 1, fluid, block + 1);
+    // Water flowing against lava forms solid blocks.
+    if (fluid == B_water && nb_fluid == B_lava) {
+      uint16_t result_block = (nb == B_lava) ? B_obsidian : B_cobblestone;
+      makeBlockChange(nx, y, nz, result_block, dimension);
+      enqueueNeighborFluids(nx, y, nz, dimension);
+    }
   }
 
 }
 
-static void enqueueFluidUpdate (short x, int16_t y, short z, uint16_t fluid, uint16_t block) {
-  // De-dup: skip if the last enqueued entry is for the same position
+static void enqueueFluidUpdate (short x, int16_t y, short z, uint8_t dimension, uint16_t fluid, uint16_t block) {
+  if (y < 0 || y > 319) return;
+  // De-dup: skip if the last enqueued entry is for the same position + block
   int tail = fluid_queue_tail;
   if (tail != fluid_queue_head) {
     int prev = (tail - 1 + FLUID_QUEUE_SIZE) % FLUID_QUEUE_SIZE;
-    if (fluid_queue[prev].x == x && fluid_queue[prev].y == y && fluid_queue[prev].z == z) return;
+    if (fluid_queue[prev].x == x && fluid_queue[prev].y == y && fluid_queue[prev].z == z &&
+        fluid_queue[prev].dimension == dimension && fluid_queue[prev].block == block) return;
   }
   int next = (tail + 1) % FLUID_QUEUE_SIZE;
   if (next == fluid_queue_head) return;
@@ -3170,6 +3773,7 @@ static void enqueueFluidUpdate (short x, int16_t y, short z, uint16_t fluid, uin
   fluid_queue[tail].z = z;
   fluid_queue[tail].fluid = fluid;
   fluid_queue[tail].block = block;
+  fluid_queue[tail].dimension = dimension;
   fluid_queue_tail = next;
 }
 
@@ -3178,20 +3782,16 @@ void processFluidQueue (void) {
   while (processed < FLUID_UPDATES_PER_TICK && fluid_queue_head != fluid_queue_tail) {
     FluidUpdateEntry entry = fluid_queue[fluid_queue_head];
     fluid_queue_head = (fluid_queue_head + 1) % FLUID_QUEUE_SIZE;
-    handleFluidMovement(entry.x, entry.y, entry.z, entry.fluid, entry.block);
+    handleFluidMovement(entry.x, entry.y, entry.z, entry.dimension, entry.fluid, entry.block);
     processed++;
   }
 }
 
-void checkFluidUpdate (short x, int16_t y, short z, uint16_t block) {
-
-  uint16_t fluid;
-  if (block >= B_water && block < B_water + 8) fluid = B_water;
-  else if (block >= B_lava && block < B_lava + 4) fluid = B_lava;
-  else return;
-
-  enqueueFluidUpdate(x, y, z, fluid, block);
-
+void checkFluidUpdate (short x, int16_t y, short z, uint16_t block, uint8_t dimension) {
+  if (y < 0 || y > 319) return;
+  uint16_t fluid = fluidBaseForBlock(block);
+  if (fluid == 0) return;
+  enqueueFluidUpdate(x, y, z, dimension, fluid, block);
 }
 
 #ifdef ENABLE_PICKUP_ANIMATION
@@ -3543,6 +4143,23 @@ void handlePlayerAction (PlayerData *player, int action, short x, short y, short
   // No additional verification is performed, the block is simply removed
   if (action == 0 && getConfiguredGameMode() == 1) {
     uint16_t block = getBlockAt2(x, y, z, player->dimension);
+    if (is_door_block(block)) {
+      uint8_t door_y = (uint8_t)y;
+      if (y > 0 && is_door_block(getBlockAt2(x, y - 1, z, player->dimension))) door_y = (uint8_t)(y - 1);
+      makeBlockChange(x, door_y, z, 0, player->dimension);
+      if (door_y < 319) makeBlockChange(x, door_y + 1, z, 0, player->dimension);
+      special_block_clear(x, door_y, z, player->dimension);
+      if (door_y < 319) special_block_clear(x, door_y + 1, z, player->dimension);
+      return;
+    }
+    if (is_bed_block(block)) {
+      short other_x; int16_t other_y; short other_z;
+      if (findOtherBedHalf(x, y, z, player->dimension, block, &other_x, &other_y, &other_z)) {
+        special_block_clear(other_x, (uint8_t)other_y, other_z, player->dimension);
+        makeBlockChange(other_x, other_y, other_z, 0, player->dimension);
+      }
+      special_block_clear(x, (uint8_t)y, z, player->dimension);
+    }
     makeBlockChange(x, y, z, 0, player->dimension);
     if (block == B_obsidian || block == B_nether_portal) {
       clearNearbyNetherPortal(x, y, z, player->dimension);
@@ -3619,6 +4236,15 @@ void handlePlayerAction (PlayerData *player, int action, short x, short y, short
   if (block == B_copper_ore) {
     item = I_raw_copper;
     drop_count = 2 + (fast_rand() % 4);
+  } else if (block == B_redstone_ore) {
+    item = I_redstone;
+    drop_count = 4 + (fast_rand() % 2);
+  } else if (block == B_lapis_ore || block == B_deepslate_lapis_ore) {
+    item = I_lapis_lazuli;
+    drop_count = 4 + (fast_rand() % 6);
+  } else if (block == B_nether_gold_ore) {
+    item = I_gold_nugget;
+    drop_count = 2 + (fast_rand() % 5);
   }
   uint8_t durability_cost = getBlockBreakDurabilityCost(held_item);
 
@@ -3681,6 +4307,27 @@ void handlePlayerAction (PlayerData *player, int action, short x, short y, short
     spawnItemEntity(x + 0.5, y + 0.5, z + 0.5, item, drop_count, player->dimension, 0, 0, 0, 0, 0);
   }
 
+  // Ore/spawner XP drops (vanilla values; only when the block is harvestable).
+  if (item || block == B_spawner) {
+    uint8_t xp_min = 0, xp_max = 0;
+    switch (block) {
+      case B_coal_ore: case B_deepslate_coal_ore: xp_min = 0; xp_max = 2; break;
+      case B_diamond_ore: xp_min = 3; xp_max = 7; break;
+      case B_emerald_ore: xp_min = 3; xp_max = 7; break;
+      case B_lapis_ore: case B_deepslate_lapis_ore: xp_min = 2; xp_max = 5; break;
+      case B_redstone_ore: xp_min = 1; xp_max = 5; break;
+      case B_nether_quartz_ore: xp_min = 2; xp_max = 5; break;
+      case B_nether_gold_ore: xp_min = 0; xp_max = 1; break;
+      case B_spawner: xp_min = 15; xp_max = 43; break;
+      default: break;
+    }
+    if (xp_max > 0) {
+      uint8_t xp = xp_min;
+      if (xp_max > xp_min) xp += (uint8_t)(fast_rand() % (xp_max - xp_min + 1));
+      if (xp > 0) spawnXpOrb(x + 0.5, y + 0.5, z + 0.5, xp, player->dimension);
+    }
+  }
+
   // Special handling for wheat drops based on maturity
   if (isWheatBlock(block)) {
     if (wheat_age >= 7) {
@@ -3717,11 +4364,12 @@ void handlePlayerAction (PlayerData *player, int action, short x, short y, short
   uint16_t block_above = getBlockAt2(x, y + 1, z, player->dimension);
   #ifdef DO_FLUID_FLOW
   if (config.do_fluid_flow) {
-    checkFluidUpdate(x, y + 1, z, block_above);
-    checkFluidUpdate(x - 1, y, z, getBlockAt2(x - 1, y, z, player->dimension));
-    checkFluidUpdate(x + 1, y, z, getBlockAt2(x + 1, y, z, player->dimension));
-    checkFluidUpdate(x, y, z - 1, getBlockAt2(x, y, z - 1, player->dimension));
-    checkFluidUpdate(x, y, z + 1, getBlockAt2(x, y, z + 1, player->dimension));
+    checkFluidUpdate(x, y + 1, z, block_above, player->dimension);
+    checkFluidUpdate(x - 1, y, z, getBlockAt2(x - 1, y, z, player->dimension), player->dimension);
+    checkFluidUpdate(x + 1, y, z, getBlockAt2(x + 1, y, z, player->dimension), player->dimension);
+    checkFluidUpdate(x, y, z - 1, getBlockAt2(x, y, z - 1, player->dimension), player->dimension);
+    checkFluidUpdate(x, y, z + 1, getBlockAt2(x, y, z + 1, player->dimension), player->dimension);
+    checkFluidUpdate(x, y - 1, z, getBlockAt2(x, y - 1, z, player->dimension), player->dimension);
   }
   #endif
 
@@ -3833,13 +4481,13 @@ static uint8_t handleBucketUse(PlayerData *player, short x, short y, short z, ui
         if (makeBlockChange(prev_x, prev_y, prev_z, fluid, player->dimension)) return true;
         #ifdef DO_FLUID_FLOW
         if (config.do_fluid_flow) {
-          checkFluidUpdate(prev_x, prev_y + 1, prev_z, getBlockAt2(prev_x, prev_y + 1, prev_z, player->dimension));
-          checkFluidUpdate(prev_x - 1, prev_y, prev_z, getBlockAt2(prev_x - 1, prev_y, prev_z, player->dimension));
-          checkFluidUpdate(prev_x + 1, prev_y, prev_z, getBlockAt2(prev_x + 1, prev_y, prev_z, player->dimension));
-          checkFluidUpdate(prev_x, prev_y, prev_z - 1, getBlockAt2(prev_x, prev_y, prev_z - 1, player->dimension));
-          checkFluidUpdate(prev_x, prev_y, prev_z + 1, getBlockAt2(prev_x, prev_y, prev_z + 1, player->dimension));
-          checkFluidUpdate(prev_x, prev_y - 1, prev_z, getBlockAt2(prev_x, prev_y - 1, prev_z, player->dimension));
-          checkFluidUpdate(prev_x, prev_y, prev_z, fluid);
+          checkFluidUpdate(prev_x, prev_y + 1, prev_z, getBlockAt2(prev_x, prev_y + 1, prev_z, player->dimension), player->dimension);
+          checkFluidUpdate(prev_x - 1, prev_y, prev_z, getBlockAt2(prev_x - 1, prev_y, prev_z, player->dimension), player->dimension);
+          checkFluidUpdate(prev_x + 1, prev_y, prev_z, getBlockAt2(prev_x + 1, prev_y, prev_z, player->dimension), player->dimension);
+          checkFluidUpdate(prev_x, prev_y, prev_z - 1, getBlockAt2(prev_x, prev_y, prev_z - 1, player->dimension), player->dimension);
+          checkFluidUpdate(prev_x, prev_y, prev_z + 1, getBlockAt2(prev_x, prev_y, prev_z + 1, player->dimension), player->dimension);
+          checkFluidUpdate(prev_x, prev_y - 1, prev_z, getBlockAt2(prev_x, prev_y - 1, prev_z, player->dimension), player->dimension);
+          checkFluidUpdate(prev_x, prev_y, prev_z, fluid, player->dimension);
         }
         #endif
         replaceHeldItemWithOverflow(player, count, item, I_bucket);
@@ -3875,12 +4523,13 @@ static uint8_t handleBucketUse(PlayerData *player, short x, short y, short z, ui
     if (makeBlockChange(x, y, z, B_air, player->dimension)) return true;
     #ifdef DO_FLUID_FLOW
     if (config.do_fluid_flow) {
-      checkFluidUpdate(x, y + 1, z, getBlockAt2(x, y + 1, z, player->dimension));
-      checkFluidUpdate(x - 1, y, z, getBlockAt2(x - 1, y, z, player->dimension));
-      checkFluidUpdate(x + 1, y, z, getBlockAt2(x + 1, y, z, player->dimension));
-      checkFluidUpdate(x, y, z - 1, getBlockAt2(x, y, z - 1, player->dimension));
-      checkFluidUpdate(x, y, z + 1, getBlockAt2(x, y, z + 1, player->dimension));
-      checkFluidUpdate(x, y - 1, z, getBlockAt2(x, y - 1, z, player->dimension));
+      checkFluidUpdate(x, y + 1, z, getBlockAt2(x, y + 1, z, player->dimension), player->dimension);
+      checkFluidUpdate(x - 1, y, z, getBlockAt2(x - 1, y, z, player->dimension), player->dimension);
+      checkFluidUpdate(x + 1, y, z, getBlockAt2(x + 1, y, z, player->dimension), player->dimension);
+      checkFluidUpdate(x, y, z - 1, getBlockAt2(x, y, z - 1, player->dimension), player->dimension);
+      checkFluidUpdate(x, y, z + 1, getBlockAt2(x, y, z + 1, player->dimension), player->dimension);
+      checkFluidUpdate(x, y - 1, z, getBlockAt2(x, y - 1, z, player->dimension), player->dimension);
+      checkFluidUpdate(x, y - 1, z, getBlockAt2(x, y - 1, z, player->dimension), player->dimension);
     }
     #endif
     replaceHeldItemWithOverflow(player, count, item, filled_bucket);
@@ -3899,14 +4548,14 @@ static uint8_t handleBucketUse(PlayerData *player, short x, short y, short z, ui
   if (!getFaceOffsetBlock(x, y, z, face, &fx, &fy, &fz)) return true;
 
   uint16_t existing = getBlockAt2(fx, fy, fz, player->dimension);
-  // Water + lava = obsidian
+  // Water touching a lava source makes obsidian; against flowing lava, cobblestone.
   if (fluid == B_water && existing >= B_lava && existing < B_lava + 4) {
-    fluid = B_obsidian;
+    fluid = (existing == B_lava) ? B_obsidian : B_cobblestone;
   } else if (fluid == B_lava && existing >= B_water && existing < B_water + 8) {
     fluid = B_obsidian;
   }
 
-  if (!isReplaceableBlock(existing)) return true;
+  if (!isFluidReplaceableBlock(existing)) return true;
   if (is_in_safe_area(fx, fz, player->dimension)) {
     sc_systemChat(player->client_fd, "§cCannot interact with blocks in protected spawn area", 54);
     return true;
@@ -3915,13 +4564,13 @@ static uint8_t handleBucketUse(PlayerData *player, short x, short y, short z, ui
   if (makeBlockChange(fx, fy, fz, fluid, player->dimension)) return true;
   #ifdef DO_FLUID_FLOW
   if (config.do_fluid_flow) {
-    checkFluidUpdate(fx, fy + 1, fz, getBlockAt2(fx, fy + 1, fz, player->dimension));
-    checkFluidUpdate(fx - 1, fy, fz, getBlockAt2(fx - 1, fy, fz, player->dimension));
-    checkFluidUpdate(fx + 1, fy, fz, getBlockAt2(fx + 1, fy, fz, player->dimension));
-    checkFluidUpdate(fx, fy, fz - 1, getBlockAt2(fx, fy, fz - 1, player->dimension));
-    checkFluidUpdate(fx, fy, fz + 1, getBlockAt2(fx, fy, fz + 1, player->dimension));
-    checkFluidUpdate(fx, fy - 1, fz, getBlockAt2(fx, fy - 1, fz, player->dimension));
-    checkFluidUpdate(fx, fy, fz, fluid);
+    checkFluidUpdate(fx, fy + 1, fz, getBlockAt2(fx, fy + 1, fz, player->dimension), player->dimension);
+    checkFluidUpdate(fx - 1, fy, fz, getBlockAt2(fx - 1, fy, fz, player->dimension), player->dimension);
+    checkFluidUpdate(fx + 1, fy, fz, getBlockAt2(fx + 1, fy, fz, player->dimension), player->dimension);
+    checkFluidUpdate(fx, fy, fz - 1, getBlockAt2(fx, fy, fz - 1, player->dimension), player->dimension);
+    checkFluidUpdate(fx, fy, fz + 1, getBlockAt2(fx, fy, fz + 1, player->dimension), player->dimension);
+    checkFluidUpdate(fx, fy - 1, fz, getBlockAt2(fx, fy - 1, fz, player->dimension), player->dimension);
+    checkFluidUpdate(fx, fy, fz, fluid, player->dimension);
   }
   #endif
   replaceHeldItemWithOverflow(player, count, item, I_bucket);
@@ -3966,15 +4615,14 @@ static uint8_t tryCreatePortalInPlane(short x, uint8_t y, short z, int8_t dx, in
 
       if (!valid) continue;
 
+      uint8_t portal_axis_z = (dx == 0) ? 1 : 0;
       for (int w = 0; w < 2; w++) {
         for (int h = 0; h < 3; h++) {
-          makeBlockChange(
-            (short)(origin_x + dx * w),
-            (uint8_t)(origin_y + h),
-            (short)(origin_z + dz * w),
-            B_nether_portal,
-            dimension
-          );
+          short px = (short)(origin_x + dx * w);
+          short pz = (short)(origin_z + dz * w);
+          uint8_t py = (uint8_t)(origin_y + h);
+          special_block_set_state(px, py, pz, dimension, B_nether_portal, portal_encode_state(portal_axis_z));
+          makeBlockChange(px, py, pz, B_nether_portal, dimension);
         }
       }
 
@@ -4208,6 +4856,8 @@ static void switchPlayerToDimension(PlayerData *player, uint8_t new_dim) {
       }
     }
     for (int dy = 1; dy <= 3; dy++) {
+      special_block_set_state(np_x, (uint8_t)(np_h + dy), np_z, DIMENSION_NETHER, B_nether_portal, portal_encode_state(0));
+      special_block_set_state(np_x + 1, (uint8_t)(np_h + dy), np_z, DIMENSION_NETHER, B_nether_portal, portal_encode_state(0));
       makeBlockChange(np_x, np_h + dy, np_z, B_nether_portal, DIMENSION_NETHER);
       makeBlockChange(np_x + 1, np_h + dy, np_z, B_nether_portal, DIMENSION_NETHER);
     }
@@ -4268,6 +4918,8 @@ static void switchPlayerToDimension(PlayerData *player, uint8_t new_dim) {
 
       // Portal blocks (2x3 interior)
       for (int dy = 1; dy <= 3; dy++) {
+        special_block_set_state(ow_np_x, (uint8_t)(ow_np_h + dy), ow_np_z, DIMENSION_OVERWORLD, B_nether_portal, portal_encode_state(0));
+        special_block_set_state(ow_np_x + 1, (uint8_t)(ow_np_h + dy), ow_np_z, DIMENSION_OVERWORLD, B_nether_portal, portal_encode_state(0));
         makeBlockChange(ow_np_x, ow_np_h + dy, ow_np_z, B_nether_portal, DIMENSION_OVERWORLD);
         makeBlockChange(ow_np_x + 1, ow_np_h + dy, ow_np_z, B_nether_portal, DIMENSION_OVERWORLD);
       }
@@ -4708,6 +5360,7 @@ static uint8_t playerHasArrowAvailable(PlayerData *player) {
 }
 
 static void makeProjectileUuid(ProjectileData *p, int slot) {
+  resetProjectileNetTracking(slot, p->x, p->y, p->z);
   uint32_t r = fast_rand();
   memcpy(p->uuid, &r, 4);
   memcpy(p->uuid + 4, &server_ticks, 4);
@@ -4888,6 +5541,158 @@ static void shootSkeletonArrow(int mob_index, double target_x, double target_y, 
   }
 }
 
+static int spawnMobProjectile(uint8_t type, double x, double y, double z,
+    double vx, double vy, double vz, uint8_t damage, uint8_t dimension) {
+  int slot = -1;
+  for (int i = 0; i < MAX_PROJECTILES; i++) {
+    if (!projectile_data[i].active) { slot = i; break; }
+  }
+  if (slot < 0) return 0;
+
+  ProjectileData *p = &projectile_data[slot];
+  p->active = 1;
+  p->type = type;
+  p->owner_index = -1;
+  p->dimension = dimension;
+  p->x = x; p->y = y; p->z = z;
+  p->vx = vx; p->vy = vy; p->vz = vz;
+  p->spawn_tick = server_ticks;
+  p->damage = damage;
+  p->stuck = 0;
+  p->fuse = 0;
+  makeProjectileUuid(p, slot);
+
+  int16_t nvx = (int16_t)(vx * 8000.0);
+  int16_t nvy = (int16_t)(vy * 8000.0);
+  int16_t nvz = (int16_t)(vz * 8000.0);
+  uint8_t yaw_byte = 0, pitch_byte = 0;
+  projectileAngles(vx, vy, vz, NULL, NULL, &yaw_byte, &pitch_byte);
+  for (int j = 0; j < MAX_PLAYERS; j++) {
+    if (player_data[j].client_fd == -1) continue;
+    if (player_data[j].dimension != dimension) continue;
+    if (player_data[j].flags & 0x20) continue;
+    sc_spawnEntity(player_data[j].client_fd, projectileEntityId(slot), p->uuid,
+      type, x, y, z, yaw_byte, pitch_byte, nvx, nvy, nvz);
+  }
+  return slot + 1;
+}
+
+static int spawnPrimedTnt (double x, double y, double z, uint8_t dimension, uint16_t fuse) {
+  int slot_plus = spawnMobProjectile(E_TNT, x, y, z,
+    ((int)(fast_rand() & 0xFF) - 128) / 4096.0, 0.2,
+    ((int)(fast_rand() & 0xFF) - 128) / 4096.0, 0, dimension);
+  if (slot_plus <= 0) return 0;
+  ProjectileData *p = &projectile_data[slot_plus - 1];
+  p->fuse = fuse;
+  return 1;
+}
+
+static uint8_t throwPlayerItemProjectile (PlayerData *player, uint8_t entity_type,
+    uint16_t *item, uint8_t *count, uint8_t inventory_slot) {
+  if (*count == 0) return 0;
+  int owner_idx = getPlayerIndexByPointer(player);
+  int slot = -1;
+  for (int i = 0; i < MAX_PROJECTILES; i++) {
+    if (!projectile_data[i].active) { slot = i; break; }
+  }
+  if (slot < 0) return 0;
+
+  ProjectileData *p = &projectile_data[slot];
+  p->active = 1;
+  p->type = entity_type;
+  p->owner_index = owner_idx;
+  p->dimension = player->dimension;
+  p->x = (double)player->x + 0.5;
+  p->y = (double)player->y + 1.3;
+  p->z = (double)player->z + 0.5;
+
+  double speed = 1.5;
+  double pitch_rad = player->pitch * M_PI / 254.0;
+  double yaw_rad = player->yaw * M_PI / 127.0;
+  p->vx = -sin(yaw_rad) * cos(pitch_rad) * speed;
+  p->vy = -sin(pitch_rad) * speed;
+  p->vz = cos(yaw_rad) * cos(pitch_rad) * speed;
+  p->spawn_tick = server_ticks;
+  p->damage = 0;
+  p->stuck = 0;
+  p->fuse = 0;
+  makeProjectileUuid(p, slot);
+
+  int16_t nvx = (int16_t)(p->vx * 8000.0);
+  int16_t nvy = (int16_t)(p->vy * 8000.0);
+  int16_t nvz = (int16_t)(p->vz * 8000.0);
+  uint8_t yaw_byte = 0, pitch_byte = 0;
+  projectileAngles(p->vx, p->vy, p->vz, NULL, NULL, &yaw_byte, &pitch_byte);
+
+  for (int j = 0; j < MAX_PLAYERS; j++) {
+    if (player_data[j].client_fd == -1) continue;
+    if (player_data[j].dimension != player->dimension) continue;
+    if (player_data[j].flags & 0x20) continue;
+    sc_spawnEntity(player_data[j].client_fd, projectileEntityId(slot), p->uuid,
+      entity_type, p->x, p->y, p->z, yaw_byte, pitch_byte, nvx, nvy, nvz);
+    sc_entityAnimation(player_data[j].client_fd, player->client_fd, 0);
+  }
+
+  *count -= 1;
+  if (*count == 0) *item = 0;
+  sc_setContainerSlot(player->client_fd, 0, serverSlotToClientSlot(0, inventory_slot), *count, *item);
+  broadcastPlayerEquipment(player);
+  return 1;
+}
+
+static void fireballExplosion (double x, double y, double z, uint8_t dimension, float power);
+
+static void tntExplosion (double x, double y, double z, uint8_t dimension) {
+  // Chain-ignite nearby TNT blocks before the main blast clears them.
+  int cx = (int)floor(x), cy = (int)floor(y), cz = (int)floor(z);
+  for (int dx = -4; dx <= 4; dx++) {
+    for (int dy = -4; dy <= 4; dy++) {
+      for (int dz = -4; dz <= 4; dz++) {
+        short bx = (short)(cx + dx);
+        int16_t by = (int16_t)(cy + dy);
+        short bz = (short)(cz + dz);
+        if (by < 0 || by > 319) continue;
+        if (dx * dx + dy * dy + dz * dz > 16) continue;
+        if (is_in_safe_area(bx, bz, dimension)) continue;
+        if (getBlockAt2(bx, by, bz, dimension) != B_tnt) continue;
+        if (makeBlockChange(bx, by, bz, 0, dimension)) continue;
+        spawnPrimedTnt((double)bx + 0.5, (double)by, (double)bz + 0.5,
+          dimension, (uint16_t)(10 + (fast_rand() % 20)));
+      }
+    }
+  }
+  fireballExplosion(x, y, z, dimension, 4.0f);
+}
+
+static void fireballExplosion(double x, double y, double z, uint8_t dimension, float power) {
+  doExplosion(x, y, z, power, dimension);
+  double radius = 2.5 + power * 0.5;
+  for (int i = 0; i < MAX_PLAYERS; i++) {
+    if (player_data[i].client_fd == -1) continue;
+    if (player_data[i].flags & 0x20) continue;
+    if (player_data[i].dimension != dimension) continue;
+    if (!isClientInPlay(player_data[i].client_fd)) continue;
+    sc_soundEffect(player_data[i].client_fd, S_GENERIC_EXPLODE,
+      SOUND_CATEGORY_HOSTILE, x, y, z, 4.0f, 1.0f);
+    double dx = (double)player_data[i].x + 0.5 - x;
+    double dy = (double)player_data[i].y + 1.0 - y;
+    double dz = (double)player_data[i].z + 0.5 - z;
+    double dist = sqrt(dx * dx + dy * dy + dz * dz);
+    if (dist < radius) {
+      uint8_t dmg = (uint8_t)((radius - dist) * 4.0f + 1.0f);
+      if (dmg < 1) dmg = 1;
+      hurtEntity(player_data[i].client_fd, -1, D_explosion, dmg);
+      if (dist > 0.01) {
+        double force = (radius - dist) / radius;
+        sc_setEntityVelocity(player_data[i].client_fd, player_data[i].client_fd,
+          (int16_t)((dx / dist) * force * 2.0 * 8000.0),
+          (int16_t)(0.4 * force * 8000.0),
+          (int16_t)((dz / dist) * force * 2.0 * 8000.0));
+      }
+    }
+  }
+}
+
 static uint8_t projectileHitsPlayer(ProjectileData *p, double x, double y, double z, PlayerData *player) {
   if (player->client_fd == -1) return 0;
   if (player->flags & 0x20) return 0;
@@ -4915,7 +5720,14 @@ static uint8_t projectileHitsMob(ProjectileData *p, double x, double y, double z
 static void syncStoppedArrow(int slot, ProjectileData *p) {
   float yaw = 0;
   float pitch = 0;
-  projectileAngles(p->vx, p->vy, p->vz, &yaw, &pitch, NULL, NULL);
+  uint8_t yaw_byte = 0, pitch_byte = 0;
+  projectileAngles(p->vx, p->vy, p->vz, &yaw, &pitch, &yaw_byte, &pitch_byte);
+  proj_net_x[slot] = p->x;
+  proj_net_y[slot] = p->y;
+  proj_net_z[slot] = p->z;
+  proj_net_yaw[slot] = yaw_byte;
+  proj_net_pitch[slot] = pitch_byte;
+  proj_net_valid[slot] = 1;
 
   for (int j = 0; j < MAX_PLAYERS; j++) {
     if (player_data[j].client_fd == -1) continue;
@@ -4959,8 +5771,10 @@ static uint8_t tryPickupStuckArrow(int slot, ProjectileData *p) {
 }
 
 static int findArrowHitEntity(ProjectileData *p, double x, double y, double z) {
-  for (int i = 0; i < MAX_MOBS; i++) {
-    if (projectileHitsMob(p, x, y, z, &mob_data[i])) return -2 - i;
+  if (p->type == E_ARROW || p->type == E_SNOWBALL || p->type == E_EGG) {
+    for (int i = 0; i < MAX_MOBS; i++) {
+      if (projectileHitsMob(p, x, y, z, &mob_data[i])) return -2 - i;
+    }
   }
 
   for (int i = 0; i < MAX_PLAYERS; i++) {
@@ -5004,6 +5818,58 @@ static void ensureGeneratedSpecialBlockState(short x, int16_t y, short z, uint8_
   if (has_state) special_block_set_state(x, uy, z, dimension, block, state);
 }
 
+static uint16_t getSpawnEggMobType(uint16_t item) {
+  switch (item) {
+    case I_zombie_spawn_egg: return E_ZOMBIE;
+    case I_skeleton_spawn_egg: return E_SKELETON;
+    case I_creeper_spawn_egg: return E_CREEPER;
+    case I_spider_spawn_egg: return E_SPIDER;
+    case I_enderman_spawn_egg: return E_ENDERMAN;
+    case I_villager_spawn_egg: return E_VILLAGER;
+    case I_piglin_spawn_egg: return E_PIGLIN;
+    case I_zombified_piglin_spawn_egg: return 148;
+    case I_chicken_spawn_egg: return 25;
+    case I_cow_spawn_egg: return 28;
+    case I_pig_spawn_egg: return 95;
+    case I_sheep_spawn_egg: return 106;
+    case I_wolf_spawn_egg: return 143;
+    case I_rabbit_spawn_egg: return 103;
+    case I_fox_spawn_egg: return 52;
+    case I_blaze_spawn_egg: return E_BLAZE;
+    case I_ghast_spawn_egg: return E_GHAST;
+    case I_magma_cube_spawn_egg: return E_MAGMA_CUBE;
+    case I_shulker_spawn_egg: return E_SHULKER;
+    case I_wither_skeleton_spawn_egg: return E_WITHER_SKELETON;
+    case I_bogged_spawn_egg: return 16;
+    case I_breeze_spawn_egg: return 17;
+    case I_drowned_spawn_egg: return 36;
+    case I_husk_spawn_egg: return 65;
+    case I_warden_spawn_egg: return 137;
+    case I_zombie_villager_spawn_egg: return 147;
+    default: return 0;
+  }
+}
+
+static uint8_t getSpawnEggMobHealth(uint8_t type) {
+  switch (type) {
+    case 25: return 4;
+    case 106: return 8;
+    case 103: return 3;
+    case E_GHAST: return 10;
+    case E_MAGMA_CUBE: return 16;
+    case E_PIGLIN: return 16;
+    case E_SPIDER: return 16;
+    case E_ENDERMAN: return 30;
+    case E_WOLF: return 8;
+    case E_FOX: return 10;
+    case E_BOGGED: return 16;
+    case E_BREEZE: return 30;
+    case E_WARDEN: return 30;
+    case E_SHULKER: return 30;
+    default: return 20;
+  }
+}
+
 void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t face, uint8_t hand) {
 
   // Check spawn protection for block interactions
@@ -5033,6 +5899,32 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
     count = &player->inventory_count[40];
     item = &player->inventory_items[40];
     slot = 40;
+  }
+
+  // Spawn eggs: spawn the mob on the targeted block face.
+  {
+    uint16_t egg_type = getSpawnEggMobType(*item);
+    if (egg_type != 0 && *count > 0 && face != 255) {
+      short sx = x, sz = z;
+      int16_t sy = y;
+      if (!getFaceOffsetBlock(x, y, z, face, &sx, &sy, &sz)) return;
+      uint8_t health = getSpawnEggMobHealth((uint8_t)egg_type);
+      uint8_t profession = 0;
+      if (egg_type == E_VILLAGER) profession = (uint8_t)(fast_rand() % 13);
+      spawnMob((uint8_t)egg_type, sx, (uint8_t)sy, sz, health, player->dimension, profession);
+      *count -= 1;
+      if (*count == 0) *item = 0;
+      sc_setContainerSlot(player->client_fd, 0, serverSlotToClientSlot(0, slot), *count, *item);
+      broadcastPlayerEquipment(player);
+      return;
+    }
+  }
+
+  // Snowballs and eggs are thrown regardless of whether a block is targeted.
+  if (*count > 0 && (*item == I_snowball || *item == I_egg)) {
+    throwPlayerItemProjectile(player, *item == I_snowball ? E_SNOWBALL : E_EGG,
+      item, count, slot);
+    return;
   }
 
   // Check interaction with containers when not sneaking
@@ -5384,7 +6276,7 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
   }
 
   // Handle throwable items when no block is targeted
-  if (face == 255 && *item == I_ender_pearl && *count > 0) {
+  if (*item == I_ender_pearl && *count > 0) {
     int owner_idx = getPlayerIndexByPointer(player);
     // Don't allow throwing if player already has an active ender pearl
     int has_active = 0;
@@ -5448,7 +6340,7 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
   }
 
   // Bottle of Enchantment: consume the bottle and grant XP
-  if (face == 255 && *item == I_experience_bottle && *count > 0) {
+  if (*item == I_experience_bottle && *count > 0) {
     // Consume one bottle
     *count -= 1;
     if (*count == 0) *item = 0;
@@ -5464,8 +6356,14 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
   // Don't proceed with block placement if no coordinates were provided
   if (face == 255) return;
 
-  // Handle flint and steel - portal creation or fire placement
+  // Handle flint and steel - portal creation, TNT priming, or fire placement
   if (*item == I_flint_and_steel) {
+    if (target == B_tnt) {
+      if (makeBlockChange(x, y, z, 0, player->dimension)) return;
+      spawnPrimedTnt((double)x + 0.5, (double)y, (double)z + 0.5, player->dimension, 80);
+      damageHeldItem(player, 1);
+      return;
+    }
     short fx = x, fz = z;
     int16_t fy = y;
     if (!getFaceOffsetBlock(x, y, z, face, &fx, &fy, &fz)) return;
@@ -6165,11 +7063,11 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
     // Calculate fluid flow
     #ifdef DO_FLUID_FLOW
     if (config.do_fluid_flow) {
-      checkFluidUpdate(x, y + 1, z, getBlockAt2(x, y + 1, z, player->dimension));
-      checkFluidUpdate(x - 1, y, z, getBlockAt2(x - 1, y, z, player->dimension));
-      checkFluidUpdate(x + 1, y, z, getBlockAt2(x + 1, y, z, player->dimension));
-      checkFluidUpdate(x, y, z - 1, getBlockAt2(x, y, z - 1, player->dimension));
-      checkFluidUpdate(x, y, z + 1, getBlockAt2(x, y, z + 1, player->dimension));
+      checkFluidUpdate(x, y + 1, z, getBlockAt2(x, y + 1, z, player->dimension), player->dimension);
+      checkFluidUpdate(x - 1, y, z, getBlockAt2(x - 1, y, z, player->dimension), player->dimension);
+      checkFluidUpdate(x + 1, y, z, getBlockAt2(x + 1, y, z, player->dimension), player->dimension);
+      checkFluidUpdate(x, y, z - 1, getBlockAt2(x, y, z - 1, player->dimension), player->dimension);
+      checkFluidUpdate(x, y, z + 1, getBlockAt2(x, y, z + 1, player->dimension), player->dimension);
     }
     #endif
   }
@@ -6180,7 +7078,7 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
 
 }
 
-void spawnMob (uint8_t type, short x, uint8_t y, short z, uint8_t health, uint8_t dimension, uint8_t profession) {
+uint8_t spawnMob (uint8_t type, short x, uint8_t y, short z, uint8_t health, uint8_t dimension, uint8_t profession) {
 
   for (int i = 0; i < MAX_MOBS; i ++) {
     // Look for type 0 (unallocated)
@@ -6194,6 +7092,7 @@ void spawnMob (uint8_t type, short x, uint8_t y, short z, uint8_t health, uint8_
     mob_data[i].data = health & 31;
     mob_data[i].anger_timer = 0;
     mob_data[i].dimension = dimension;
+    mob_data[i].air = 300;
     // Initialize movement to 0
     mob_data[i].move_dx = 0;
     mob_data[i].move_dz = 0;
@@ -6204,6 +7103,12 @@ void spawnMob (uint8_t type, short x, uint8_t y, short z, uint8_t health, uint8_
     mob_data[i].look_yaw = 0;
     mob_data[i].look_pitch = 0;
     mob_data[i].profession = profession;
+    mob_net_x[i] = mob_data[i].x;
+    mob_net_y[i] = mob_data[i].y;
+    mob_net_z[i] = mob_data[i].z;
+    mob_net_yaw[i] = 0;
+    mob_net_head_yaw[i] = 0;
+    mob_net_visible[i] = 0;
     // Reset trade usage tracking
     for (int t = 0; t < 5; t++) mob_trade_uses[i][t] = 0;
 
@@ -6242,8 +7147,10 @@ void spawnMob (uint8_t type, short x, uint8_t y, short z, uint8_t health, uint8_
     // Send entity metadata (villager profession, sheep sheared, etc.)
     broadcastMobMetadata(-1, -2 - i);
 
-    break;
+    return 1;
   }
+
+  return 0;
 
 }
 
@@ -6306,6 +7213,9 @@ void spawnXpOrb (double x, double y, double z, uint8_t value, uint8_t dimension)
     xp_orb_data[idx].count = xpOrbCountFromValue(value);
     xp_orb_data[idx].dimension = dimension;
     xp_orb_data[idx].age = 0;
+    xp_net_x[idx] = x;
+    xp_net_y[idx] = y;
+    xp_net_z[idx] = z;
 
     // Generate a UUID for this orb
     uint8_t uuid[16];
@@ -6365,6 +7275,7 @@ void spawnItemEntity (double x, double y, double z, uint16_t item, uint8_t count
     item_entity_data[idx].damage = damage;
     item_entity_data[idx].uid = uid;
     item_entity_data[idx].dimension = dimension;
+    item_entity_data[idx].in_water = 0;
     item_entity_data[idx].age = 0;
 
     int entity_id = ITEM_ENTITY_ID_BASE - idx;
@@ -6418,12 +7329,22 @@ void tickItemEntities (void) {
     int entity_id = ITEM_ENTITY_ID_BASE - i;
     item_entity_data[i].age++;
 
+    int cur_bx = (int)floor(item_entity_data[i].x);
+    int cur_by = (int)floor(item_entity_data[i].y);
+    int cur_bz = (int)floor(item_entity_data[i].z);
+    uint8_t cur_dim = item_entity_data[i].dimension;
+    uint16_t cur_block = getBlockAt2(cur_bx, cur_by, cur_bz, cur_dim);
+    uint8_t now_in_water = isWaterBlock(cur_block);
+    uint8_t was_in_water = item_entity_data[i].in_water;
+    item_entity_data[i].in_water = now_in_water;
+    if (now_in_water) item_entity_data[i].on_ground = 0;
+
     // Simulate physics: gravity and drag. Grounded items can lose support
     // when leaves/blocks below them are broken, so let them fall again.
     if (item_entity_data[i].on_ground) {
-      int bx = (int)floor(item_entity_data[i].x);
-      int by = (int)floor(item_entity_data[i].y);
-      int bz = (int)floor(item_entity_data[i].z);
+      int bx = cur_bx;
+      int by = cur_by;
+      int bz = cur_bz;
       uint16_t block_below = getBlockAt2(bx, by - 1, bz, item_entity_data[i].dimension);
       if (isPassableBlock(block_below) && item_entity_data[i].y > -64) {
         item_entity_data[i].on_ground = 0;
@@ -6444,7 +7365,59 @@ void tickItemEntities (void) {
       }
     }
 
-    if (!item_entity_data[i].on_ground) {
+    if (now_in_water) {
+      // Buoyancy: float items rest near the top of the water column.
+      int ws = get_water_surface_y(cur_bx, cur_bz, cur_dim);
+      double target_y = (ws > 0) ? ((double)ws + 0.85) : item_entity_data[i].y;
+      double desired_vy = (target_y - item_entity_data[i].y) * 0.12;
+      if (desired_vy > 0.08) desired_vy = 0.08;
+      if (desired_vy < -0.08) desired_vy = -0.08;
+      item_entity_data[i].vy = item_entity_data[i].vy * 0.5 + desired_vy * 0.5;
+      item_entity_data[i].vx *= 0.85;
+      item_entity_data[i].vz *= 0.85;
+
+      double next_x = item_entity_data[i].x + item_entity_data[i].vx;
+      if (itemEntityPositionBlocked(next_x, item_entity_data[i].y, item_entity_data[i].z, cur_dim)) {
+        item_entity_data[i].vx = 0;
+      } else {
+        item_entity_data[i].x = next_x;
+      }
+      double next_z = item_entity_data[i].z + item_entity_data[i].vz;
+      if (itemEntityPositionBlocked(item_entity_data[i].x, item_entity_data[i].y, next_z, cur_dim)) {
+        item_entity_data[i].vz = 0;
+      } else {
+        item_entity_data[i].z = next_z;
+      }
+      double next_y = item_entity_data[i].y + item_entity_data[i].vy;
+      if (next_y < -64) next_y = -64;
+      if (item_entity_data[i].vy > 0 && itemEntityPositionBlocked(item_entity_data[i].x, next_y, item_entity_data[i].z, cur_dim)) {
+        item_entity_data[i].vy = 0;
+      } else {
+        item_entity_data[i].y = next_y;
+      }
+      if (ws > 0 && item_entity_data[i].y > target_y) {
+        item_entity_data[i].y = target_y;
+        if (item_entity_data[i].vy > 0) item_entity_data[i].vy = 0;
+      }
+
+      // Periodic sync while in water so the client matches server buoyancy.
+      if (was_in_water != now_in_water || (item_entity_data[i].age % 4 == 0)) {
+        for (int j = 0; j < MAX_PLAYERS; j++) {
+          if (player_data[j].client_fd == -1) continue;
+          if (player_data[j].flags & 0x20) continue;
+          if (player_data[j].dimension != cur_dim) continue;
+          double dx = player_data[j].x - item_entity_data[i].x;
+          double dz = player_data[j].z - item_entity_data[i].z;
+          if (dx * dx + dz * dz > item_view_dist_sq) continue;
+          sc_teleportEntity(player_data[j].client_fd, entity_id,
+            item_entity_data[i].x, item_entity_data[i].y, item_entity_data[i].z, 0, 0);
+          sc_setEntityVelocity(player_data[j].client_fd, entity_id,
+            (int16_t)(item_entity_data[i].vx * 8000.0),
+            (int16_t)(item_entity_data[i].vy * 8000.0),
+            (int16_t)(item_entity_data[i].vz * 8000.0));
+        }
+      }
+    } else if (!item_entity_data[i].on_ground) {
       // Vanilla: gravity only, no air drag. Items maintain horizontal
       // velocity until they hit the ground, then use friction.
       item_entity_data[i].vy -= 0.04;
@@ -6495,6 +7468,24 @@ void tickItemEntities (void) {
             sc_setEntityVelocity(player_data[j].client_fd, entity_id, 0, 0, 0);
           }
         }
+      }
+    }
+
+    // If the item just left water, sync its position/velocity once.
+    if (was_in_water && !now_in_water) {
+      for (int j = 0; j < MAX_PLAYERS; j++) {
+        if (player_data[j].client_fd == -1) continue;
+        if (player_data[j].flags & 0x20) continue;
+        if (player_data[j].dimension != cur_dim) continue;
+        double dx = player_data[j].x - item_entity_data[i].x;
+        double dz = player_data[j].z - item_entity_data[i].z;
+        if (dx * dx + dz * dz > item_view_dist_sq) continue;
+        sc_teleportEntity(player_data[j].client_fd, entity_id,
+          item_entity_data[i].x, item_entity_data[i].y, item_entity_data[i].z, 0, 0);
+        sc_setEntityVelocity(player_data[j].client_fd, entity_id,
+          (int16_t)(item_entity_data[i].vx * 8000.0),
+          (int16_t)(item_entity_data[i].vy * 8000.0),
+          (int16_t)(item_entity_data[i].vz * 8000.0));
       }
     }
 
@@ -6575,23 +7566,25 @@ void tickItemEntities (void) {
   }
 }
 
-// Count how many mobs are near a player (within configured spawn range)
-static uint8_t countMobsNearPlayer (PlayerData *player) {
+// Count how many mobs are near a player (within despawn range so off-range mobs can't accumulate)
+static uint8_t isHostileMobType (uint8_t type);
+static uint8_t isPassiveMobType (uint8_t type);
+static uint8_t countMobsNearPlayerClass (PlayerData *player, uint8_t hostile_class) {
   uint8_t count = 0;
-  int range = config.mob_spawn_range;
+  int range = config.mob_despawn_distance > 0 ? config.mob_despawn_distance : MOB_DESPAWN_DISTANCE;
+  double range_sq = (double)range * (double)range;
   for (int i = 0; i < MAX_MOBS; i ++) {
     if (mob_data[i].type == 0) continue;
     if ((mob_data[i].data & 31) == 0) continue; // Skip dead mobs
     if (mob_data[i].dimension != player->dimension) continue;
-    // Exclude villagers (managed by village system) and fish (own cap)
-    // so they don't clog the general passive/hostile spawn cap.
-    if (mob_data[i].type == E_VILLAGER) continue;
-    if (mob_data[i].type == E_COD || mob_data[i].type == E_SALMON ||
-        mob_data[i].type == E_PUFFERFISH || mob_data[i].type == E_TROPICAL_FISH) continue;
-    double dx = fabs(mob_data[i].x - player->x);
-    double dz = fabs(mob_data[i].z - player->z);
-    uint16_t dist = (uint16_t)(dx + dz);
-    if (dist <= (unsigned int)range) count ++;
+    if (hostile_class) {
+      if (!isHostileMobType(mob_data[i].type)) continue;
+    } else {
+      if (!isPassiveMobType(mob_data[i].type)) continue;
+    }
+    double dx = mob_data[i].x - ((double)player->x + 0.5);
+    double dz = mob_data[i].z - ((double)player->z + 0.5);
+    if (dx * dx + dz * dz <= range_sq) count ++;
   }
   return count;
 }
@@ -6600,14 +7593,54 @@ static int mobBlockCoord (double v) {
   return (int)floor(v);
 }
 
-static uint8_t canMobOccupyPosition (double x, double y, double z, uint8_t dimension) {
+static double mobCollisionHeight (uint8_t type) {
+  if (type == E_ENDERMAN || type == E_WARDEN) return 2.9;
+  if (type == E_GHAST) return 4.0;
+  if (type == E_WITHER_SKELETON) return 2.4;
+  if (type == E_SHULKER) return 1.0;
+  if (type == E_RABBIT) return 0.6;
+  if (type == E_FOX) return 0.8;
+  if (type == E_WOLF) return 0.9;
+  return 1.8;
+}
+
+static uint8_t isFlyingMobType (uint8_t type) {
+  return type == E_GHAST || type == E_BLAZE || type == E_BREEZE;
+}
+
+static uint8_t isUndeadMobType (uint8_t type) {
+  return type == E_ZOMBIE || type == E_SKELETON || type == 148 || type == 145 ||
+         type == E_WITHER_SKELETON || type == E_DROWNED || type == E_HUSK ||
+         type == E_ZOMBIE_VILLAGER;
+}
+
+static uint8_t isHostileMobType (uint8_t type) {
+  switch (type) {
+    case E_ZOMBIE: case E_SKELETON: case E_SPIDER: case E_CREEPER:
+    case E_ENDERMAN: case E_PIGLIN: case 148:
+    case E_BLAZE: case E_GHAST: case E_MAGMA_CUBE:
+    case E_SHULKER: case E_WITHER_SKELETON:
+    case E_DROWNED: case E_HUSK: case E_ZOMBIE_VILLAGER:
+    case E_BOGGED: case E_BREEZE: case E_WARDEN:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+static uint8_t isPassiveMobType (uint8_t type) {
+  return type == 25 || type == 28 || type == 95 || type == 106 ||
+         type == E_RABBIT || type == E_FOX || type == E_WOLF;
+}
+
+static uint8_t canMobOccupyPositionH (double x, double y, double z, uint8_t dimension, double height) {
   const double radius = 0.3;
   int min_x = mobBlockCoord(x - radius);
   int max_x = mobBlockCoord(x + radius);
   int min_z = mobBlockCoord(z - radius);
   int max_z = mobBlockCoord(z + radius);
   int min_y = mobBlockCoord(y);
-  int max_y = mobBlockCoord(y + 1.8);
+  int max_y = mobBlockCoord(y + height);
 
   for (int bx = min_x; bx <= max_x; bx ++) {
     for (int bz = min_z; bz <= max_z; bz ++) {
@@ -6618,6 +7651,10 @@ static uint8_t canMobOccupyPosition (double x, double y, double z, uint8_t dimen
   }
 
   return true;
+}
+
+static uint8_t canMobOccupyPosition (double x, double y, double z, uint8_t dimension) {
+  return canMobOccupyPositionH(x, y, z, dimension, 1.8);
 }
 
 static uint8_t hasMobFloorBelow (double x, double y, double z, uint8_t dimension) {
@@ -6637,8 +7674,12 @@ static uint8_t hasMobFloorBelow (double x, double y, double z, uint8_t dimension
   return false;
 }
 
+static uint8_t canMobStepToH (double x, double y, double z, uint8_t dimension, double height) {
+  return canMobOccupyPositionH(x, y, z, dimension, height) && hasMobFloorBelow(x, y, z, dimension);
+}
+
 static uint8_t canMobStepTo (double x, double y, double z, uint8_t dimension) {
-  return canMobOccupyPosition(x, y, z, dimension) && hasMobFloorBelow(x, y, z, dimension);
+  return canMobStepToH(x, y, z, dimension, 1.8);
 }
 
 static uint8_t countMobsNearPositionOfType(double x, double y, double z, uint8_t dimension, double radius, uint8_t type) {
@@ -6748,11 +7789,12 @@ static void spawnDungeonMobs(PlayerData *player) {
       short spawn_x = spawner->x + dx;
       short spawn_z = spawner->z + dz;
       uint8_t spawn_y = spawner->y;
-      if (!canMobStepTo((double)spawn_x + 0.5, spawn_y, (double)spawn_z + 0.5, DIMENSION_OVERWORLD)) continue;
+      if (!canMobStepToH((double)spawn_x + 0.5, spawn_y, (double)spawn_z + 0.5, DIMENSION_OVERWORLD,
+          mobCollisionHeight(spawner->mob_type))) continue;
 
       uint8_t mob_health = 20;  // Default: 20 HP (zombies/skeletons in dungeons)
       if (spawner->mob_type == E_SPIDER) mob_health = 16;
-      spawnMob(spawner->mob_type, spawn_x, spawn_y, spawn_z, mob_health, DIMENSION_OVERWORLD, 0);
+      spawned = spawnMob(spawner->mob_type, spawn_x, spawn_y, spawn_z, mob_health, DIMENSION_OVERWORLD, 0);
     }
 
     if (spawned) continue;
@@ -6766,12 +7808,12 @@ static void spawnDungeonMobs(PlayerData *player) {
         short spawn_x = spawner->x + dx;
         short spawn_z = spawner->z + dz;
         uint8_t spawn_y = spawner->y;
-        if (!canMobStepTo((double)spawn_x + 0.5, spawn_y, (double)spawn_z + 0.5, DIMENSION_OVERWORLD)) continue;
+        if (!canMobStepToH((double)spawn_x + 0.5, spawn_y, (double)spawn_z + 0.5, DIMENSION_OVERWORLD,
+            mobCollisionHeight(spawner->mob_type))) continue;
 
         uint8_t mob_health = 20;  // Default: 20 HP (zombies/skeletons in dungeons)
         if (spawner->mob_type == E_SPIDER) mob_health = 16;
-        spawnMob(spawner->mob_type, spawn_x, spawn_y, spawn_z, mob_health, DIMENSION_OVERWORLD, 0);
-        spawned = 1;
+        spawned = spawnMob(spawner->mob_type, spawn_x, spawn_y, spawn_z, mob_health, DIMENSION_OVERWORLD, 0);
         }
       }
     }
@@ -6781,16 +7823,16 @@ static void spawnVillageVillagers(PlayerData *player) {
 
   if (player->dimension != DIMENSION_OVERWORLD) return;
 
-  short house_x[72], house_z[72];
+  short house_x[16], house_z[16];
   uint8_t house_count = 0;
 
-  // Villages are keyed by 48x48 cells, while houses can sit near a cell edge.
-  // Scan adjacent cells so standing in a visible village still finds its houses.
+  // Villages are keyed by VILLAGE_SPACING cells; scan nearby cells and
+  // deduplicate houses (the same village cell is returned by several offsets).
   for (int dz = -1; dz <= 1; dz ++) {
     for (int dx = -1; dx <= 1; dx ++) {
-      short tmp_x[8], tmp_z[8];
-      uint8_t found = getVillageHousePositions(player->x + dx * 48, player->z + dz * 48, tmp_x, tmp_z, 8);
-      for (uint8_t i = 0; i < found && house_count < 72; i ++) {
+      short tmp_x[16], tmp_z[16];
+      uint8_t found = getVillageHousePositions(player->x + dx * 48, player->z + dz * 48, tmp_x, tmp_z, 16);
+      for (uint8_t i = 0; i < found && house_count < 16; i ++) {
         double px = (double)player->x + 0.5;
         double pz = (double)player->z + 0.5;
         double hx = (double)tmp_x[i] + 0.5;
@@ -6798,6 +7840,11 @@ static void spawnVillageVillagers(PlayerData *player) {
         double dist_x = hx - px;
         double dist_z = hz - pz;
         if (dist_x * dist_x + dist_z * dist_z > 80.0 * 80.0) continue;
+        int duplicate = 0;
+        for (uint8_t h = 0; h < house_count; h++) {
+          if (house_x[h] == tmp_x[i] && house_z[h] == tmp_z[i]) { duplicate = 1; break; }
+        }
+        if (duplicate) continue;
         house_x[house_count] = tmp_x[i];
         house_z[house_count] = tmp_z[i];
         house_count++;
@@ -6823,7 +7870,7 @@ static void spawnVillageVillagers(PlayerData *player) {
     }
   }
 
-  uint8_t target = house_count > 12 ? 12 : house_count;
+  uint8_t target = house_count;
   if (existing >= target) return;
 
   uint8_t start = fast_rand() % house_count;
@@ -6850,8 +7897,9 @@ static void spawnVillageVillagers(PlayerData *player) {
     if (!isPassableSpawnBlock(getBlockAt2(house_x[h], y + 1, house_z[h], DIMENSION_OVERWORLD))) continue;
 
     uint8_t profession = getVillageProfession(house_x[h], house_z[h]);
-    spawnMob(E_VILLAGER, house_x[h], y, house_z[h], 20, DIMENSION_OVERWORLD, profession);
-    existing++;
+    if (spawnMob(E_VILLAGER, house_x[h], y, house_z[h], 20, DIMENSION_OVERWORLD, profession)) {
+      existing++;
+    }
   }
 
 }
@@ -6863,6 +7911,9 @@ static void spawnFishInWater(PlayerData *player) {
 
   int max_mobs = config.mob_spawn_max_per_player;
   int spawn_range = config.mob_spawn_range;
+  int loaded_range = config.view_distance * 16;
+  if (loaded_range < 16) loaded_range = 16;
+  if (spawn_range > loaded_range) spawn_range = loaded_range;
   int min_dist = config.mob_spawn_min_distance;
 
   // Count existing fish near this player
@@ -6874,10 +7925,10 @@ static void spawnFishInWater(PlayerData *player) {
     // Check if this is a fish
     if (mob_data[i].type != E_COD && mob_data[i].type != E_SALMON &&
         mob_data[i].type != E_PUFFERFISH && mob_data[i].type != E_TROPICAL_FISH) continue;
-    double dx = fabs(mob_data[i].x - player->x);
-    double dz = fabs(mob_data[i].z - player->z);
-    uint16_t dist = (uint16_t)(dx + dz);
-    if (dist <= (unsigned int)spawn_range) existing_fish++;
+    double dx = mob_data[i].x - ((double)player->x + 0.5);
+    double dz = mob_data[i].z - ((double)player->z + 0.5);
+    double cap_dist = (double)spawn_range + 16.0;
+    if (dx * dx + dz * dz <= cap_dist * cap_dist) existing_fish++;
   }
 
   // Limit fish count (use up to half of mob slots for fish)
@@ -6909,7 +7960,7 @@ static void spawnFishInWater(PlayerData *player) {
 
   // Try up to 10 random offsets and search a 7x7 diamond area around each
   if (verbose_mode) terminal_ui_log("[DEBUG]  -> Scanning for water positions...");
-  for (int attempt = 0; attempt < 10 && water_spot_count < MAX_WATER_SPOTS; attempt++) {
+  for (int attempt = 0; attempt < 6 && water_spot_count < MAX_WATER_SPOTS; attempt++) {
     int16_t offset_x, offset_z;
     getRandomSpawnOffset(min_dist, spawn_range, &offset_x, &offset_z);
     short base_x = (short)(player->x + offset_x);
@@ -7000,6 +8051,9 @@ static uint8_t getEndSpawnSurfaceY (short x, short z) {
 static void spawnMobsAroundPlayer (PlayerData *player) {
   int max_mobs = config.mob_spawn_max_per_player;
   int spawn_range = config.mob_spawn_range;
+  int loaded_range = config.view_distance * 16;
+  if (loaded_range < 16) loaded_range = 16;
+  if (spawn_range > loaded_range) spawn_range = loaded_range;
   int min_dist = config.mob_spawn_min_distance;
 
   // Dungeon spawners are block-driven and should keep working even when the
@@ -7009,27 +8063,26 @@ static void spawnMobsAroundPlayer (PlayerData *player) {
   // Fish have their own independent cap, so they're not blocked by the
   // general mob cap. This is important because the world may have many
   // pre-existing mobs loaded from disk.
-  if (player->dimension == DIMENSION_OVERWORLD) {
+  if (player->dimension == DIMENSION_OVERWORLD && server_ticks % 100 == 0) {
     spawnFishInWater(player);
   }
 
-  // Count existing mobs near this player
-  uint8_t existing = countMobsNearPlayer(player);
+  uint8_t hostile_existing = countMobsNearPlayerClass(player, 1);
+  uint8_t passive_existing = countMobsNearPlayerClass(player, 0);
+  int hostile_cap = max_mobs;
+  int passive_cap = max_mobs / 2;
+  if (passive_cap < 1) passive_cap = 1;
   if (verbose_mode)
-    terminal_ui_log("[DEBUG] spawnMobsAroundPlayer: dim=%d existing=%d max_mobs=%d", player->dimension, existing, max_mobs);
-  if ((int)existing >= max_mobs) {
-    if (verbose_mode) terminal_ui_log("[DEBUG]  -> Mob cap full, skipping");
-    return;
-  }
-
-  uint8_t slots_left = (uint8_t)(max_mobs - existing);
+    terminal_ui_log("[DEBUG] spawnMobsAroundPlayer: dim=%d hostile=%d/%d passive=%d/%d",
+      player->dimension, hostile_existing, hostile_cap, passive_existing, passive_cap);
 
   // Endermen spawn in the End
   if (player->dimension == DIMENSION_END) {
     if (verbose_mode) terminal_ui_log("[DEBUG]  -> In End dimension");
-    uint8_t endermen_to_spawn = (fast_rand() % slots_left) + 1;
-    if (endermen_to_spawn > slots_left / 2) endermen_to_spawn = slots_left / 2;
-    if (endermen_to_spawn < 1) endermen_to_spawn = 1;
+    if ((int)hostile_existing >= hostile_cap) return;
+    uint8_t slots_left = (uint8_t)(hostile_cap - hostile_existing);
+    uint8_t endermen_to_spawn = 1 + (fast_rand() % 2);
+    if (endermen_to_spawn > slots_left) endermen_to_spawn = slots_left;
 
     for (uint8_t s = 0; s < endermen_to_spawn; s ++) {
       int16_t offset_x, offset_z;
@@ -7040,37 +8093,47 @@ static void spawnMobsAroundPlayer (PlayerData *player) {
       uint8_t surface_y = getEndSpawnSurfaceY(spawn_x, spawn_z);
       if (surface_y == 0) continue;
 
-      // Enderman spawns in the End — capped at 30 (max 5-bit health field)
-      spawnMob(E_ENDERMAN, spawn_x, surface_y + 1, spawn_z, 30, player->dimension, 0);
+      uint8_t end_type = E_ENDERMAN;
+      uint8_t end_health = 30;
+      int ax = spawn_x < 0 ? -spawn_x : spawn_x;
+      int az = spawn_z < 0 ? -spawn_z : spawn_z;
+      if ((ax > 500 || az > 500) && (fast_rand() % 3) == 0) {
+        end_type = E_SHULKER;
+        end_health = 30;
+      }
+      if (!canMobStepToH((double)spawn_x + 0.5, surface_y + 1, (double)spawn_z + 0.5,
+          player->dimension, mobCollisionHeight(end_type))) continue;
+      if (spawnMob(end_type, spawn_x, surface_y + 1, spawn_z, end_health, player->dimension, 0)) {
+        hostile_existing++;
+        if ((int)hostile_existing >= hostile_cap) break;
+      }
     }
 
     return;
   }
 
-  spawnVillageVillagers(player);
+  if (server_ticks % 100 == 0) spawnVillageVillagers(player);
 
-  // Passive mob types: Chicken(25), Cow(28), Pig(95), Sheep(106)
-  static const uint8_t passive_types[] = { 25, 28, 95, 106 };
-  static const uint8_t num_passive_types = 4;
+  // Passive mob types: Chicken(25), Cow(28), Pig(95), Sheep(106), Rabbit, Fox, Wolf
+  static const uint8_t passive_types[] = { 25, 28, 95, 106, E_RABBIT, E_RABBIT, E_FOX, E_WOLF };
+  static const uint8_t num_passive_types = 8;
 
   // Hostile mob types: Zombie(145), Skeleton(110), Spider(119), Creeper(30) - spawn only at night.
-  // Enderman(39) is weighted rare (~1/11 chance per hostile spawn).
-  static const uint8_t hostile_types[] = { 145, 145, 145, 145, E_SKELETON, E_SKELETON, E_SKELETON, E_SPIDER, E_SPIDER, E_CREEPER, E_ENDERMAN };
-  static const uint8_t num_hostile_types = 11;
+  // Enderman(39) and Zombie Villager(147) are rare.
+  static const uint8_t hostile_types[] = { 145, 145, 145, 145, E_SKELETON, E_SKELETON, E_SKELETON, E_SPIDER, E_SPIDER, E_CREEPER, E_ENDERMAN, E_ZOMBIE_VILLAGER };
+  static const uint8_t num_hostile_types = 12;
 
   // Determine if it's night (world_time >= 12000)
   uint8_t is_night = (world_time >= 12000);
 
-
-
   if (player->dimension == DIMENSION_NETHER) {
     if (verbose_mode) terminal_ui_log("[DEBUG]  -> In Nether dimension");
-    // Spawn piglins
-    uint8_t piglins_to_spawn = (fast_rand() % slots_left) + 1;
-    if (piglins_to_spawn > slots_left / 2) piglins_to_spawn = slots_left / 2;
-    if (piglins_to_spawn < 1) piglins_to_spawn = 1;
+    if ((int)hostile_existing >= hostile_cap) return;
+    uint8_t slots_left = (uint8_t)(hostile_cap - hostile_existing);
+    uint8_t to_spawn = 1 + (fast_rand() % (slots_left > 2 ? 2 : slots_left));
+    if (to_spawn > slots_left) to_spawn = slots_left;
 
-    for (uint8_t s = 0; s < piglins_to_spawn; s ++) {
+    for (uint8_t s = 0; s < to_spawn; s ++) {
       int16_t offset_x, offset_z;
       getRandomSpawnOffset(min_dist, spawn_range, &offset_x, &offset_z);
       short spawn_x = player->x + offset_x;
@@ -7079,98 +8142,108 @@ static void spawnMobsAroundPlayer (PlayerData *player) {
       uint8_t surface_y = getNetherSpawnSurfaceY(spawn_x, spawn_z);
       if (surface_y == 0) continue;
 
-      // Regular Piglin (96) spawns in the Nether
-      spawnMob(E_PIGLIN, spawn_x, surface_y + 1, spawn_z, 16, player->dimension, 0);
-    }
-
-    // Also spawn zombified piglins
-    uint8_t zombie_piglins_to_spawn = (fast_rand() % slots_left) + 1;
-    if (zombie_piglins_to_spawn > slots_left / 4) zombie_piglins_to_spawn = slots_left / 4;
-    if (zombie_piglins_to_spawn < 1) zombie_piglins_to_spawn = 1;
-
-    for (uint8_t s = 0; s < zombie_piglins_to_spawn; s ++) {
-      int16_t offset_x, offset_z;
-      getRandomSpawnOffset(min_dist, spawn_range, &offset_x, &offset_z);
-      short spawn_x = player->x + offset_x;
-      short spawn_z = player->z + offset_z;
-
-      uint8_t surface_y = getNetherSpawnSurfaceY(spawn_x, spawn_z);
-      if (surface_y == 0) continue;
-
-      // Zombified Piglin(148) spawns in the Nether regardless of time of day — vanilla health is 20
-      spawnMob(148, spawn_x, surface_y + 1, spawn_z, 20, player->dimension, 0);
+      static const uint8_t nether_types[] = {
+        E_PIGLIN, E_PIGLIN, 148, 148, E_BLAZE, E_GHAST,
+        E_MAGMA_CUBE, E_WITHER_SKELETON
+      };
+      uint8_t ntype = nether_types[fast_rand() % (sizeof(nether_types) / sizeof(nether_types[0]))];
+      uint8_t nhealth = 20;
+      if (ntype == E_PIGLIN) nhealth = 16;
+      else if (ntype == E_GHAST) nhealth = 10;
+      else if (ntype == E_MAGMA_CUBE) nhealth = 16;
+      if (!canMobStepToH((double)spawn_x + 0.5, surface_y + 1, (double)spawn_z + 0.5,
+          player->dimension, mobCollisionHeight(ntype))) continue;
+      if (spawnMob(ntype, spawn_x, surface_y + 1, spawn_z, nhealth, player->dimension, 0)) {
+        hostile_existing++;
+        if ((int)hostile_existing >= hostile_cap) break;
+      }
     }
 
     return;
   }
 
-  // Try to spawn mobs in random positions behind the player
-  uint8_t to_spawn = (fast_rand() % slots_left) + 1; // Spawn 1 to slots_left
-  for (uint8_t s = 0; s < to_spawn; s ++) {
+  // Passive mobs: day only, separate cap from hostiles so night spawns aren't blocked.
+  if (!is_night && (int)passive_existing < passive_cap) {
+    uint8_t slots_left = (uint8_t)(passive_cap - passive_existing);
+    uint8_t to_spawn = 1 + (fast_rand() % (slots_left > 2 ? 2 : slots_left));
+    if (to_spawn > slots_left) to_spawn = slots_left;
+    for (uint8_t s = 0; s < to_spawn; s ++) {
 
-    int16_t offset_x, offset_z;
-    getRandomSpawnOffset(min_dist, spawn_range, &offset_x, &offset_z);
-    short spawn_x = player->x + offset_x;
-    short spawn_z = player->z + offset_z;
-
-
-    // Get the surface height at this position
-    uint8_t surface_y = getHeightAt(spawn_x, spawn_z);
-    if (surface_y == 0) continue; // Invalid height
-
-    // Check that the block at surface is grass or snow
-      uint16_t surface_block = getBlockAt(spawn_x, surface_y, spawn_z);
-    if (surface_block != B_grass_block &&
-        surface_block != B_snowy_grass_block &&
-        surface_block != B_snow_block) continue;
-
-    // Check that the two blocks above are passable (enough headroom)
-    if (!isPassableSpawnBlock(getBlockAt(spawn_x, surface_y + 1, spawn_z))) continue;
-    if (!isPassableSpawnBlock(getBlockAt(spawn_x, surface_y + 2, spawn_z))) continue;
-
-    // Pick a random passive mob type
-    uint8_t type = passive_types[fast_rand() % num_passive_types];
-
-    // Vanilla health values for passive mobs
-    uint8_t health = 10;
-    if (type == 25) health = 4;   // Chicken: vanilla 4 HP
-    else if (type == 106) health = 8;  // Sheep: vanilla 8 HP
-    spawnMob(type, spawn_x, surface_y + 1, spawn_z, health, player->dimension, 0);
-  }
-
-  // Spawn hostile mobs (zombies) only at night, and never on peaceful
-  if (is_night && num_hostile_types > 0 && config.difficulty != 0) {
-    uint8_t hostile_to_spawn = (fast_rand() % slots_left) + 1;
-    if (hostile_to_spawn > slots_left / 2) hostile_to_spawn = slots_left / 2;
-    if (hostile_to_spawn < 1) hostile_to_spawn = 1;
-
-    int hostile_range = 2; // Zombies spawn within 2 blocks
-
-    for (uint8_t s = 0; s < hostile_to_spawn; s ++) {
       int16_t offset_x, offset_z;
-      getRandomSpawnOffset(min_dist, hostile_range, &offset_x, &offset_z);
+      getRandomSpawnOffset(min_dist, spawn_range, &offset_x, &offset_z);
       short spawn_x = player->x + offset_x;
       short spawn_z = player->z + offset_z;
 
+      // Get the surface height at this position
+      uint8_t surface_y = getHeightAt(spawn_x, spawn_z);
+      if (surface_y == 0) continue; // Invalid height
+
+      // Check that the block at surface is grass or snow
+      uint16_t surface_block = getBlockAt(spawn_x, surface_y, spawn_z);
+      if (surface_block != B_grass_block &&
+          surface_block != B_snowy_grass_block &&
+          surface_block != B_snow_block) continue;
+
+      // Check that the two blocks above are passable (enough headroom)
+      if (!isPassableSpawnBlock(getBlockAt(spawn_x, surface_y + 1, spawn_z))) continue;
+      if (!isPassableSpawnBlock(getBlockAt(spawn_x, surface_y + 2, spawn_z))) continue;
+
+      // Pick a random passive mob type
+      uint8_t type = passive_types[fast_rand() % num_passive_types];
+
+      // Vanilla health values for passive mobs
+      uint8_t health = 10;
+      if (type == 25) health = 4;   // Chicken: vanilla 4 HP
+      else if (type == 106) health = 8;  // Sheep: vanilla 8 HP
+      else if (type == E_RABBIT) health = 3; // Rabbit: 3 HP
+      else if (type == E_FOX) health = 10;   // Fox: 10 HP
+      else if (type == E_WOLF) health = 8;   // Wolf: 8 HP
+      if (spawnMob(type, spawn_x, surface_y + 1, spawn_z, health, player->dimension, 0)) {
+        passive_existing++;
+        if ((int)passive_existing >= passive_cap) break;
+      }
+    }
+  }
+
+  // Spawn hostile mobs only at night, and never on peaceful
+  if (is_night && num_hostile_types > 0 && config.difficulty != 0 &&
+      (int)hostile_existing < hostile_cap) {
+    uint8_t slots_left = (uint8_t)(hostile_cap - hostile_existing);
+    uint8_t hostile_to_spawn = 1 + (fast_rand() % (slots_left > 2 ? 2 : slots_left));
+    if (hostile_to_spawn > slots_left) hostile_to_spawn = slots_left;
+
+    for (uint8_t s = 0; s < hostile_to_spawn; s ++) {
+      int16_t offset_x, offset_z;
+      getRandomSpawnOffset(min_dist, spawn_range, &offset_x, &offset_z);
+      short spawn_x = player->x + offset_x;
+      short spawn_z = player->z + offset_z;
 
       uint8_t surface_y = getHeightAt(spawn_x, spawn_z);
       if (surface_y == 0) continue;
 
-    uint16_t surface_block = getBlockAt(spawn_x, surface_y, spawn_z);
+      uint8_t biome = getCachedChunkBiome(div_floor(spawn_x, CHUNK_SIZE), div_floor(spawn_z, CHUNK_SIZE));
+      uint8_t desert = (biome == W_desert || biome == W_badlands);
+      uint16_t surface_block = getBlockAt(spawn_x, surface_y, spawn_z);
+      uint8_t sand_ok = surface_block == B_sand && (desert || biome == 0);
       if (surface_block != B_grass_block &&
           surface_block != B_snowy_grass_block &&
-          surface_block != B_snow_block) continue;
+          surface_block != B_snow_block && !sand_ok) continue;
 
       if (!isPassableSpawnBlock(getBlockAt(spawn_x, surface_y + 1, spawn_z))) continue;
       if (!isPassableSpawnBlock(getBlockAt(spawn_x, surface_y + 2, spawn_z))) continue;
 
       uint8_t type = hostile_types[fast_rand() % num_hostile_types];
+      if (sand_ok && (type == 145 || type == E_SKELETON)) type = E_HUSK;
+      else if (biome == W_swamp && type == E_SKELETON) type = E_BOGGED;
       uint8_t health = 20;  // Zombies(145) and Skeletons(E_SKELETON): vanilla 20 HP
       if (type == E_ENDERMAN) health = 30;  // Capped at 30 (max 5-bit health field)
       else if (type == E_SPIDER) health = 16;
       else if (type == E_CREEPER) health = 20;
 
-      spawnMob(type, spawn_x, surface_y + 1, spawn_z, health, player->dimension, 0);
+      if (spawnMob(type, spawn_x, surface_y + 1, spawn_z, health, player->dimension, 0)) {
+        hostile_existing++;
+        if ((int)hostile_existing >= hostile_cap) break;
+      }
     }
   }
 
@@ -7644,6 +8717,15 @@ static void dropPlayerInventoryOnDeath(PlayerData *player) {
   player->flagval_8 = 0;
   player->cursor_damage = 0;
   player->cursor_uid = 0;
+
+  // Drop XP that would have been lost (roughly vanilla: 7 per level, capped at 100).
+  int xp_drop = (int)player->xp_level * 7;
+  if (xp_drop > 100) xp_drop = 100;
+  while (xp_drop > 0) {
+    uint8_t chunk = xp_drop > 10 ? 10 : (uint8_t)xp_drop;
+    spawnXpOrb(player->x + 0.5, player->y + 0.5, player->z + 0.5, chunk, player->dimension);
+    xp_drop -= chunk;
+  }
 }
 
 void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t damage) {
@@ -7884,6 +8966,7 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
     // Cactus damage also wears armor (matches vanilla).
     if (effective_damage > 0 && damage_type != D_fall && damage_type != D_drown &&
         damage_type != D_starve && damage_type != D_out_of_world) {
+      uint8_t armor_changed = 0;
       for (int slot = 36; slot <= 39; slot++) {
         uint16_t item = player->inventory_items[slot];
         uint16_t max_damage = getItemMaxDamage(item);
@@ -7893,9 +8976,18 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
           player->inventory_items[slot] = 0;
           player->inventory_count[slot] = 0;
           player->inventory_damage[slot] = 0;
+          player->item_uid[slot] = 0;
         } else {
           player->inventory_damage[slot] = (uint16_t)new_damage;
         }
+        armor_changed = 1;
+      }
+      if (armor_changed) {
+        for (int slot = 36; slot <= 39; slot++) {
+          sc_setContainerSlot(player->client_fd, 0, serverSlotToClientSlot(0, slot),
+            player->inventory_count[slot], player->inventory_items[slot]);
+        }
+        broadcastPlayerEquipment(player);
       }
     }
 
@@ -7919,7 +9011,8 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
     mob->data |= (3 << 6);
     // Make passive mobs run instantly when hit
     if (mob->type == 25 || mob->type == 28 || mob->type == 95 ||
-        mob->type == 106 || mob->type == E_VILLAGER ||
+        mob->type == 106 || mob->type == E_RABBIT || mob->type == E_FOX ||
+        mob->type == E_WOLF || mob->type == E_VILLAGER ||
         mob->type == E_COD || mob->type == E_SALMON ||
         mob->type == E_PUFFERFISH || mob->type == E_TROPICAL_FISH) {
       mob->move_timer = 0; // Force immediate direction change
@@ -7929,7 +9022,8 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
 
     // Hurt sound for passive mobs
     if (mob->type == 25 || mob->type == 28 || mob->type == 95 ||
-        mob->type == 106 || mob->type == E_VILLAGER ||
+        mob->type == 106 || mob->type == E_RABBIT || mob->type == E_FOX ||
+        mob->type == E_WOLF || mob->type == E_VILLAGER ||
         mob->type == E_COD || mob->type == E_SALMON ||
         mob->type == E_PUFFERFISH || mob->type == E_TROPICAL_FISH) {
       int hurt_sound = -1;
@@ -7938,6 +9032,9 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
         case 28: hurt_sound = S_COW_HURT; break;
         case 95: hurt_sound = S_PIG_HURT; break;
         case 106: hurt_sound = S_SHEEP_HURT; break;
+        case E_RABBIT: hurt_sound = S_RABBIT_HURT; break;
+        case E_FOX: hurt_sound = S_FOX_HURT; break;
+        case E_WOLF: hurt_sound = S_WOLF_HURT; break;
         case E_VILLAGER: hurt_sound = S_VILLAGER_HURT; break;
         case E_COD: hurt_sound = S_COD_HURT; break;
         case E_SALMON: hurt_sound = S_SALMON_HURT; break;
@@ -7993,6 +9090,17 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
         case E_ENDERMAN: hurt_sound = S_ENDERMAN_HURT; break;
         case E_PIGLIN: hurt_sound = S_PIGLIN_HURT; hurt_cat = SOUND_CATEGORY_NEUTRAL; break;
         case 148: hurt_sound = S_ZOMBIFIED_PIGLIN_HURT; break;
+        case E_BLAZE: hurt_sound = S_BLAZE_HURT; break;
+        case E_GHAST: hurt_sound = S_GHAST_HURT; break;
+        case E_MAGMA_CUBE: hurt_sound = S_MAGMA_CUBE_HURT; break;
+        case E_SHULKER: hurt_sound = S_SHULKER_HURT; break;
+        case E_WITHER_SKELETON: hurt_sound = S_WITHER_SKELETON_HURT; break;
+        case E_DROWNED: hurt_sound = S_DROWNED_HURT; break;
+        case E_HUSK: hurt_sound = S_HUSK_HURT; break;
+        case E_ZOMBIE_VILLAGER: hurt_sound = S_ZOMBIE_VILLAGER_HURT; break;
+        case E_BOGGED: hurt_sound = S_BOGGED_HURT; break;
+        case E_BREEZE: hurt_sound = S_BREEZE_HURT; break;
+        case E_WARDEN: hurt_sound = S_WARDEN_HURT; break;
       }
       if (hurt_sound > 0) {
         broadcastMobSound(entity_id, hurt_sound, hurt_cat, 1.0f, (float)(fast_rand() % 20 + 90) / 100.0f);
@@ -8042,6 +9150,41 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
             spawnItemEntity(mob->x, mob_death_y + 0.5, mob->z, I_rotten_flesh, fast_rand() % 3, mob->dimension, 0, 0, 0, 0, 0);
             if ((fast_rand() & 3) == 0) spawnItemEntity(mob->x, mob_death_y + 0.5, mob->z, I_gold_ingot, 1, mob->dimension, 0, 0, 0, 0, 0);
             break;
+          case E_BLAZE:
+            if ((fast_rand() & 1) == 0) spawnItemEntity(mob->x, mob_death_y + 0.5, mob->z, I_blaze_rod, 1, mob->dimension, 0, 0, 0, 0, 0);
+            break;
+          case E_GHAST:
+            if ((fast_rand() & 1) == 0) spawnItemEntity(mob->x, mob_death_y + 0.5, mob->z, I_ghast_tear, 1, mob->dimension, 0, 0, 0, 0, 0);
+            if ((fast_rand() % 3) != 0) spawnItemEntity(mob->x, mob_death_y + 0.5, mob->z, I_gunpowder, 1 + (fast_rand() % 2), mob->dimension, 0, 0, 0, 0, 0);
+            break;
+          case E_MAGMA_CUBE:
+            if ((fast_rand() % 3) == 0) spawnItemEntity(mob->x, mob_death_y + 0.5, mob->z, I_magma_cream, 1, mob->dimension, 0, 0, 0, 0, 0);
+            break;
+          case E_SHULKER:
+            if ((fast_rand() & 1) == 0) spawnItemEntity(mob->x, mob_death_y + 0.5, mob->z, I_shulker_shell, 1, mob->dimension, 0, 0, 0, 0, 0);
+            break;
+          case E_WITHER_SKELETON:
+            if ((fast_rand() & 1) == 0) spawnItemEntity(mob->x, mob_death_y + 0.5, mob->z, I_bone, 1 + (fast_rand() % 2), mob->dimension, 0, 0, 0, 0, 0);
+            if ((fast_rand() % 3) == 0) spawnItemEntity(mob->x, mob_death_y + 0.5, mob->z, I_coal, 1, mob->dimension, 0, 0, 0, 0, 0);
+            if ((fast_rand() % 40) == 0) spawnItemEntity(mob->x, mob_death_y + 0.5, mob->z, I_wither_skeleton_skull, 1, mob->dimension, 0, 0, 0, 0, 0);
+            break;
+          case E_DROWNED:
+          case E_HUSK:
+          case E_ZOMBIE_VILLAGER:
+            if (fast_rand() % 3 != 0) spawnItemEntity(mob->x, mob_death_y + 0.5, mob->z, I_rotten_flesh, 1 + (fast_rand() & 1), mob->dimension, 0, 0, 0, 0, 0);
+            if (mob->type == E_DROWNED && (fast_rand() % 20) == 0) spawnItemEntity(mob->x, mob_death_y + 0.5, mob->z, I_copper_ingot, 1, mob->dimension, 0, 0, 0, 0, 0);
+            break;
+          case E_BOGGED:
+            if ((fast_rand() & 1) == 0) spawnItemEntity(mob->x, mob_death_y + 0.5, mob->z, I_bone, 1, mob->dimension, 0, 0, 0, 0, 0);
+            if ((fast_rand() % 3) == 0) spawnItemEntity(mob->x, mob_death_y + 0.5, mob->z, I_arrow, 1, mob->dimension, 0, 0, 0, 0, 0);
+            break;
+          case E_WARDEN:
+            if ((fast_rand() & 1) == 0) spawnItemEntity(mob->x, mob_death_y + 0.5, mob->z, I_sculk_catalyst, 1, mob->dimension, 0, 0, 0, 0, 0);
+            break;
+          case E_RABBIT:
+            if ((fast_rand() & 1) == 0) spawnItemEntity(mob->x, mob_death_y + 0.5, mob->z, I_rabbit_hide, 1, mob->dimension, 0, 0, 0, 0, 0);
+            if ((fast_rand() & 1) == 0) spawnItemEntity(mob->x, mob_death_y + 0.5, mob->z, I_rabbit, 1, mob->dimension, 0, 0, 0, 0, 0);
+            break;
           default: break;
         }
       }
@@ -8065,6 +9208,16 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
         case E_ENDERMAN: xp_value = 5; break;                  // Enderman: 5 XP
         case E_PIGLIN: xp_value = 5; break;                    // Piglin: 5 XP
         case 148: xp_value = 5; break;                         // Zombified Piglin: 5 XP
+        case E_BLAZE: xp_value = 10; break;                    // Blaze: 10 XP
+        case E_GHAST: xp_value = 5; break;                     // Ghast: 5 XP
+        case E_MAGMA_CUBE: xp_value = 1 + (fast_rand() % 4); break; // Magma Cube: 1-4 XP
+        case E_SHULKER: xp_value = 5; break;                   // Shulker: 5 XP
+        case E_WITHER_SKELETON: xp_value = 5; break;           // Wither Skeleton: 5 XP
+        case E_DROWNED: case E_HUSK: case E_ZOMBIE_VILLAGER: case E_BOGGED:
+        case E_BREEZE: case E_WARDEN: xp_value = 5; break;
+        case E_RABBIT: xp_value = 1 + (fast_rand() % 3); break;
+        case E_FOX: xp_value = 1 + (fast_rand() & 1); break;
+        case E_WOLF: xp_value = 1 + (fast_rand() % 3); break;
         default: xp_value = 2; break;                          // Other: 2 XP
       }
       if (xp_value > 0) {
@@ -8079,6 +9232,8 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
   for (int i = 0; i < MAX_PLAYERS; i ++) {
     int client_fd = player_data[i].client_fd;
     if (client_fd == -1) continue;
+    if (player_data[i].flags & 0x20) continue; // client still loading
+    if (!isClientInPlay(client_fd)) continue;
     if (!damage_blocked) sc_damageEvent(client_fd, entity_id, damage_type);
     // Below this, handle death events
     if (!entity_died) continue;
@@ -8494,11 +9649,8 @@ void handleServerTick (int64_t time_since_last_tick) {
       mob_data[i].type == E_TROPICAL_FISH
     );
     uint8_t passive = (
-      mob_data[i].type == 25 || // Chicken
-      mob_data[i].type == 28 || // Cow
-      mob_data[i].type == 95 || // Pig
-      mob_data[i].type == 106 || // Sheep
-      mob_data[i].type == E_VILLAGER || // Villager
+      isPassiveMobType(mob_data[i].type) ||
+      mob_data[i].type == E_VILLAGER ||
       is_fish
     );
     // Mob "panic" timer, set to 3 after being hit
@@ -8508,7 +9660,8 @@ void handleServerTick (int64_t time_since_last_tick) {
     // Burn overworld zombies and skeletons if above ground during sunlight.
     // Nether mobs should not burn based on overworld time of day.
     if (mob_data[i].dimension == DIMENSION_OVERWORLD &&
-        (mob_data[i].type == 145 || mob_data[i].type == E_SKELETON) &&
+        (mob_data[i].type == 145 || mob_data[i].type == E_SKELETON ||
+         mob_data[i].type == E_ZOMBIE_VILLAGER) &&
         (world_time < 13000 || world_time > 23460) && mob_data[i].y > 48) {
       hurtEntity(entity_id, -1, D_on_fire, 2);
     }
@@ -8574,6 +9727,19 @@ void handleServerTick (int64_t time_since_last_tick) {
             ambient_sound = mob_data[i].anger_timer > 0 ? S_ZOMBIFIED_PIGLIN_ANGRY : S_ZOMBIFIED_PIGLIN_AMBIENT;
             ambient_cat = SOUND_CATEGORY_HOSTILE;
             break;
+          case E_BLAZE: ambient_sound = S_BLAZE_AMBIENT; ambient_cat = SOUND_CATEGORY_HOSTILE; break;
+          case E_GHAST: ambient_sound = S_GHAST_AMBIENT; ambient_cat = SOUND_CATEGORY_HOSTILE; break;
+          case E_MAGMA_CUBE: ambient_sound = S_MAGMA_CUBE_SQUISH; ambient_cat = SOUND_CATEGORY_HOSTILE; break;
+          case E_SHULKER: ambient_sound = S_SHULKER_AMBIENT; ambient_cat = SOUND_CATEGORY_HOSTILE; break;
+          case E_WITHER_SKELETON: ambient_sound = S_WITHER_SKELETON_AMBIENT; ambient_cat = SOUND_CATEGORY_HOSTILE; break;
+          case E_DROWNED: ambient_sound = S_DROWNED_AMBIENT; ambient_cat = SOUND_CATEGORY_HOSTILE; break;
+          case E_HUSK: ambient_sound = S_HUSK_AMBIENT; ambient_cat = SOUND_CATEGORY_HOSTILE; break;
+          case E_ZOMBIE_VILLAGER: ambient_sound = S_ZOMBIE_VILLAGER_AMBIENT; ambient_cat = SOUND_CATEGORY_HOSTILE; break;
+          case E_BOGGED: ambient_sound = S_BOGGED_AMBIENT; ambient_cat = SOUND_CATEGORY_HOSTILE; break;
+          case E_WARDEN: ambient_sound = S_WARDEN_AMBIENT; ambient_cat = SOUND_CATEGORY_HOSTILE; break;
+          case E_RABBIT: ambient_sound = S_RABBIT_AMBIENT; break;
+          case E_FOX: ambient_sound = S_FOX_AMBIENT; break;
+          case E_WOLF: ambient_sound = S_WOLF_AMBIENT; break;
           case 25: ambient_sound = S_CHICKEN_AMBIENT; break;  // Chicken
           case 28: ambient_sound = S_COW_AMBIENT; break;      // Cow
           case 95: ambient_sound = S_PIG_AMBIENT; break;      // Pig
@@ -8605,13 +9771,16 @@ void handleServerTick (int64_t time_since_last_tick) {
         if (diff < -128) diff += 256;
         uint8_t staring = 0;
         if (abs(diff) <= 8) {
-          double dy = mob_data[i].y - (closest_player->y + 1.6);
+          // Target the enderman's eyes, not its feet (enderman eye height 2.55).
+          double dy = (mob_data[i].y + 2.55) - (closest_player->y + 1.62);
           double horiz_dist = sqrt(dist_sq);
           if (horiz_dist > 0.5) {
             double pitch_rad = atan2(dy, horiz_dist);
-            int8_t target_pitch = (int8_t)(pitch_rad * RAD_TO_MOBROT);
+            // Player pitch is stored as degrees * 127 / 90, positive = looking down.
+            const double rad_to_pitch = 127.0 / (3.14159265358979323846 / 2.0);
+            int8_t target_pitch = (int8_t)(-pitch_rad * rad_to_pitch);
             int16_t pitch_diff = (int16_t)((int16_t)(int8_t)closest_player->pitch - (int16_t)target_pitch);
-            if (abs((int)pitch_diff) <= 8) staring = 1;
+            if (abs((int)pitch_diff) <= 10) staring = 1;
           }
         }
         if (staring) {
@@ -8651,6 +9820,34 @@ void handleServerTick (int64_t time_since_last_tick) {
       mob_data[i].type = 0;
       continue;
     }
+    {
+      int loaded_r = config.view_distance * 16;
+      if (loaded_r < 32) loaded_r = 32;
+      if (closest_dist_double > (double)loaded_r * (double)loaded_r) continue;
+    }
+
+    // Drowning: land mobs have a breath meter when their eyes are underwater.
+    {
+      uint8_t dim = mob_data[i].dimension;
+      double eye_height = (mob_data[i].type == E_ENDERMAN) ? 2.55 : 1.6;
+      uint16_t head_block = getBlockAt2(
+        mobBlockCoord(mob_data[i].x),
+        (int)floor(mob_data[i].y + eye_height),
+        mobBlockCoord(mob_data[i].z), dim);
+      if (!is_fish && !isUndeadMobType(mob_data[i].type)) {
+        if (isWaterBlock(head_block)) {
+          if (mob_data[i].air > 0) mob_data[i].air--;
+          if (mob_data[i].air == 0 && server_ticks % 20 == 0) {
+            hurtEntity(entity_id, -1, D_drown, 2);
+          }
+        } else if (mob_data[i].air < 300) {
+          mob_data[i].air += 4;
+          if (mob_data[i].air > 300) mob_data[i].air = 300;
+        }
+      } else {
+        mob_data[i].air = 300;
+      }
+    }
 
     // Random look-around behavior - all mobs occasionally look in random directions
     if (mob_data[i].look_timer > 0) {
@@ -8668,9 +9865,12 @@ void handleServerTick (int64_t time_since_last_tick) {
     double new_x = old_x, new_z = old_z;
     double new_y = old_y;
     uint8_t yaw = mob_data[i].yaw_store;  // Keep current yaw from stored direction
+    uint8_t prev_yaw_store = mob_data[i].yaw_store;
 
-    // Movement increment per tick (sub-block movement for smoothness)
-    double move_amount = 0.05;  // Move 0.05 blocks per tick for smooth walking
+    // Movement increment per tick (sub-block movement for smoothness).
+    // Keep this above 0.05 blocks/tick: the vanilla client only derives body
+    // yaw from movement when horizontal delta^2 exceeds ~0.0025.
+    double move_amount = 0.06;  // Move 0.06 blocks per tick for smooth walking
 
     // Fish-specific swimming behavior
     if (is_fish) {
@@ -8924,9 +10124,12 @@ void handleServerTick (int64_t time_since_last_tick) {
       double dist_to_player = sqrt(closest_dist_double);
       double y_diff = fabs(old_y - closest_player->y);
       uint8_t has_los = 0;
+      double los_max = 16.0;
+      if (mob_data[i].type == E_GHAST) los_max = 36.0;
+      else if (mob_data[i].type == E_BLAZE || mob_data[i].type == E_BREEZE || mob_data[i].type == E_SHULKER) los_max = 20.0;
       // Throttle line-of-sight checks: only every 8 ticks for mobs > 6 blocks,
       // every 4 ticks otherwise — LOS is expensive and rarely changes per tick.
-      if (dist_to_player <= 16.0) {
+      if (dist_to_player <= los_max) {
         uint8_t los_interval = (dist_to_player > 6.0) ? 8 : 4;
         if ((server_ticks + (uint32_t)i) % los_interval == 0) {
           has_los = hasLineOfSight(
@@ -8935,14 +10138,12 @@ void handleServerTick (int64_t time_since_last_tick) {
             mob_data[i].dimension
           );
         } else {
-          // Reuse last known LOS state.  Mob and player rarely move fast
-          // enough to meaningfully change LOS in 4-8 ticks.
           has_los = (mob_data[i].data >> 5) & 1;
         }
       }
 
       // Store the LOS result in a data bit for reuse next tick
-      if (dist_to_player <= 16.0) {
+      if (dist_to_player <= los_max) {
         if (has_los) mob_data[i].data |= (1 << 5);
         else mob_data[i].data &= ~(1 << 5);
       }
@@ -8961,8 +10162,8 @@ void handleServerTick (int64_t time_since_last_tick) {
       }
 
       // Skeleton AI: maintain distance and shoot arrows
-      if (mob_data[i].type == E_SKELETON) {
-        // Skeleton melee attack if cornered (very close)
+      if (mob_data[i].type == E_SKELETON || mob_data[i].type == E_BOGGED) {
+        // Skeleton/bogged melee attack if cornered (very close)
         if (dist_to_player < 2.0 && y_diff < 2.0 && has_los) {
           if (mob_data[i].move_timer <= 0) {
             if (closest_player->client_fd != -1) {
@@ -9134,12 +10335,9 @@ void handleServerTick (int64_t time_since_last_tick) {
                   mob_data[i].move_timer = 60; // 3-second cooldown before next teleport
                   broadcastMobMetadata(-1, entity_id);
                   broadcastMobSound(entity_id, S_ENDERMAN_TELEPORT, SOUND_CATEGORY_HOSTILE, 1.0f, 1.0f);
-                  for (int pj = 0; pj < MAX_PLAYERS; pj++) {
-                    if (player_data[pj].client_fd == -1) continue;
-                    if (player_data[pj].dimension != mob_data[i].dimension) continue;
-                    sc_teleportEntity(player_data[pj].client_fd, entity_id,
-                      mob_data[i].x, mob_data[i].y, mob_data[i].z, 0, 0);
-                  }
+                  mob_net_visible[i] = 0;
+                  mob_net_yaw[i] = 0;
+                  mob_net_head_yaw[i] = 0;
                   // Update movement targets so the teleported position is preserved
                   new_x = mob_data[i].x;
                   new_y = mob_data[i].y;
@@ -9184,14 +10382,104 @@ void handleServerTick (int64_t time_since_last_tick) {
           new_z += to_player_nz * spider_speed;
           yaw = (uint8_t)(((int)(yaw_to_player + 0.5) - 64) & 255);
         }
+      } else if (mob_data[i].type == E_BREEZE) {
+        if (dist_to_player <= 16.0 && y_diff < 8.0 && has_los) {
+          if (mob_data[i].move_timer <= 0) {
+            double dx = closest_player->x - old_x;
+            double dy = (closest_player->y + 1.2) - (old_y + 1.5);
+            double dz = closest_player->z - old_z;
+            double len = sqrt(dx * dx + dy * dy + dz * dz);
+            if (len > 0.001) {
+              double sp = 0.55;
+              spawnMobProjectile(E_WIND_CHARGE, old_x, old_y + 1.5, old_z,
+                dx / len * sp, dy / len * sp, dz / len * sp, 1, mob_data[i].dimension);
+              broadcastMobSound(entity_id, S_BREEZE_SHOOT, SOUND_CATEGORY_HOSTILE, 1.0f, 1.0f);
+            }
+            mob_data[i].move_timer = 60;
+          }
+          if (has_player_dir && dist_to_player > 6.0) {
+            new_x += to_player_nx * move_amount;
+            new_z += to_player_nz * move_amount;
+            yaw = (uint8_t)(((int)(yaw_to_player + 0.5) - 64) & 255);
+          }
+        }
+        if (mob_data[i].move_timer > 0) mob_data[i].move_timer--;
+      } else if (mob_data[i].type == E_BLAZE) {
+        double blaze_speed = move_amount * 1.2;
+        if (dist_to_player <= 18.0 && y_diff < 8.0 && has_los) {
+          if (mob_data[i].move_timer <= 0) {
+            double dx = closest_player->x - old_x;
+            double dy = (closest_player->y + 1.2) - (old_y + 1.5);
+            double dz = closest_player->z - old_z;
+            double len = sqrt(dx * dx + dy * dy + dz * dz);
+            if (len > 0.001) {
+              double sp = 0.5;
+              spawnMobProjectile(E_SMALL_FIREBALL, old_x, old_y + 1.5, old_z,
+                dx / len * sp, dy / len * sp, dz / len * sp, 5, mob_data[i].dimension);
+              broadcastMobSound(entity_id, S_BLAZE_SHOOT, SOUND_CATEGORY_HOSTILE, 1.0f, 1.0f);
+            }
+            mob_data[i].move_timer = 40;
+          }
+          if (has_player_dir) {
+            if (dist_to_player > 9.0) {
+              new_x += to_player_nx * blaze_speed;
+              new_z += to_player_nz * blaze_speed;
+              yaw = (uint8_t)(((int)(yaw_to_player + 0.5) - 64) & 255);
+            } else if (dist_to_player < 4.0) {
+              new_x -= to_player_nx * blaze_speed;
+              new_z -= to_player_nz * blaze_speed;
+            }
+          }
+        }
+        if (mob_data[i].move_timer > 0) mob_data[i].move_timer--;
+      } else if (mob_data[i].type == E_GHAST) {
+        if (dist_to_player <= 36.0 && has_los && mob_data[i].move_timer <= 0) {
+          double dx = closest_player->x - old_x;
+          double dy = (closest_player->y + 1.2) - (old_y + 2.0);
+          double dz = closest_player->z - old_z;
+          double len = sqrt(dx * dx + dy * dy + dz * dz);
+          if (len > 0.001) {
+            double sp = 0.35;
+            spawnMobProjectile(E_FIREBALL, old_x, old_y + 2.0, old_z,
+              dx / len * sp, dy / len * sp, dz / len * sp, 6, mob_data[i].dimension);
+            broadcastMobSound(entity_id, S_GHAST_SHOOT, SOUND_CATEGORY_HOSTILE, 1.0f, 1.0f);
+          }
+          mob_data[i].move_timer = 80;
+        }
+        if (mob_data[i].move_timer > 0) mob_data[i].move_timer--;
+        // Slow drift; keeps vertical altitude (flying)
+        if (has_player_dir && dist_to_player < 20.0) {
+          new_x -= to_player_nx * move_amount;
+          new_z -= to_player_nz * move_amount;
+        }
+      } else if (mob_data[i].type == E_SHULKER) {
+        if (dist_to_player <= 20.0 && has_los && mob_data[i].move_timer <= 0) {
+          double dx = closest_player->x - old_x;
+          double dy = (closest_player->y + 1.2) - (old_y + 0.5);
+          double dz = closest_player->z - old_z;
+          double len = sqrt(dx * dx + dy * dy + dz * dz);
+          if (len > 0.001) {
+            double sp = 0.35;
+            spawnMobProjectile(E_SHULKER_BULLET, old_x, old_y + 0.5, old_z,
+              dx / len * sp, dy / len * sp, dz / len * sp, 4, mob_data[i].dimension);
+            broadcastMobSound(entity_id, S_SHULKER_SHOOT, SOUND_CATEGORY_HOSTILE, 1.0f, 1.0f);
+          }
+          mob_data[i].move_timer = 60;
+        }
+        if (mob_data[i].move_timer > 0) mob_data[i].move_timer--;
+        new_x = old_x;
+        new_z = old_z;
       } else {
-        // Standard hostile melee AI (zombies, piglins)
+        // Standard hostile melee AI (zombies, piglins, magma cubes, wither skeletons)
+        uint8_t melee_dmg = 4;
+        if (mob_data[i].type == E_WITHER_SKELETON) melee_dmg = 5;
+        else if (mob_data[i].type == E_WARDEN) melee_dmg = 15;
 
         // If we're within attack range, hurt the player
         if (dist_to_player < attack_range && y_diff < 2.0 && has_los) {
           if (mob_data[i].move_timer <= 0) {
             if (closest_player->client_fd != -1) {
-              hurtEntity(closest_player->client_fd, entity_id, D_generic, 4);
+              hurtEntity(closest_player->client_fd, entity_id, D_generic, melee_dmg);
             }
             mob_data[i].move_timer = 20;
           }
@@ -9213,8 +10501,17 @@ void handleServerTick (int64_t time_since_last_tick) {
     // Collision + one-block step-up.  Most ticks the mob hasn't crossed
     // a block boundary (moves <0.1 blocks/tick), so we skip the expensive
     // bounding-box cascade when staying within the same horizontal block.
+    double mob_height = mobCollisionHeight(mob_data[i].type);
+    uint8_t is_flying_mob = isFlyingMobType(mob_data[i].type);
+    uint8_t mob_in_water = 0;
     if (!is_fish) {
       new_y = old_y;
+      uint8_t dim = mob_data[i].dimension;
+      int fx = mobBlockCoord(old_x), fy = mobBlockCoord(old_y), fz = mobBlockCoord(old_z);
+      uint16_t feet_b = getBlockAt2(fx, fy, fz, dim);
+      double eye_h = (mob_data[i].type == E_ENDERMAN) ? 2.55 : 1.6;
+      uint16_t head_b = getBlockAt2(fx, (int)floor(old_y + eye_h), fz, dim);
+      mob_in_water = isWaterBlock(feet_b) || isWaterBlock(head_b);
     }
     uint8_t stepped_up = false;
 
@@ -9247,13 +10544,13 @@ void handleServerTick (int64_t time_since_last_tick) {
       uint8_t same_block = (obx == nbx && obz == nbz);
 
       if (!same_block ||
-          !canMobOccupyPosition(new_x, old_y, new_z, mob_data[i].dimension)) {
-        if (canMobStepTo(new_x, old_y + 1.0, new_z, mob_data[i].dimension)) {
+          !canMobOccupyPositionH(new_x, old_y, new_z, mob_data[i].dimension, mob_height)) {
+        if (canMobStepToH(new_x, old_y + 1.0, new_z, mob_data[i].dimension, mob_height)) {
           new_y = old_y + 1.0;
           stepped_up = true;
         } else {
-          if (!canMobOccupyPosition(new_x, old_y, old_z, mob_data[i].dimension)) {
-            if (canMobStepTo(new_x, old_y + 1.0, old_z, mob_data[i].dimension)) {
+          if (!canMobOccupyPositionH(new_x, old_y, old_z, mob_data[i].dimension, mob_height)) {
+            if (canMobStepToH(new_x, old_y + 1.0, old_z, mob_data[i].dimension, mob_height)) {
               new_y = old_y + 1.0;
               new_z = old_z;
               stepped_up = true;
@@ -9264,8 +10561,8 @@ void handleServerTick (int64_t time_since_last_tick) {
           }
 
           double test_y = stepped_up ? new_y : old_y;
-          if (!canMobOccupyPosition(new_x, test_y, new_z, mob_data[i].dimension)) {
-            if (!stepped_up && canMobStepTo(new_x, old_y + 1.0, new_z, mob_data[i].dimension)) {
+          if (!canMobOccupyPositionH(new_x, test_y, new_z, mob_data[i].dimension, mob_height)) {
+            if (!stepped_up && canMobStepToH(new_x, old_y + 1.0, new_z, mob_data[i].dimension, mob_height)) {
               new_y = old_y + 1.0;
               stepped_up = true;
             } else {
@@ -9277,12 +10574,34 @@ void handleServerTick (int64_t time_since_last_tick) {
       }
     }
 
-    // Fish don't fall - they float in water
-    if (!is_fish && !stepped_up &&
+    // Fish don't fall - they float in water. Land mobs float upward in water
+    // until their head reaches the surface instead of walking along the bottom.
+    if (!is_fish && mob_in_water) {
+      int hx = mobBlockCoord(new_x), hz = mobBlockCoord(new_z);
+      double eye_h = (mob_data[i].type == E_ENDERMAN) ? 2.55 : 1.6;
+      int head_y = (int)floor(new_y + eye_h);
+      if (isWaterBlock(getBlockAt2(hx, head_y, hz, mob_data[i].dimension)) &&
+          canMobOccupyPositionH(new_x, new_y + 0.04, new_z, mob_data[i].dimension, mob_height)) {
+        new_y += 0.04;
+      }
+    }
+    if (!is_fish && !is_flying_mob && !mob_in_water && !stepped_up &&
         !hasMobFloorBelow(new_x, new_y, new_z, mob_data[i].dimension) &&
-        canMobOccupyPosition(new_x, old_y - 1.0, new_z, mob_data[i].dimension)) {
+        canMobOccupyPositionH(new_x, old_y - 1.0, new_z, mob_data[i].dimension, mob_height)) {
       new_y = old_y - 1.0;
     }
+
+    // Face the direction we actually moved after collision resolution.
+    // This also fixes branches that moved without setting yaw (fish, drift,
+    // retreating mobs) and keeps yaw_store persistent across ticks.
+    double actual_dx = new_x - old_x;
+    double actual_dz = new_z - old_z;
+    if (actual_dx * actual_dx + actual_dz * actual_dz > 0.0001) {
+      double move_angle = atan2(actual_dz, actual_dx) * RAD_TO_MOBROT;
+      int yaw_units = (int)lround(move_angle);
+      yaw = (uint8_t)((yaw_units - 64) & 255);
+    }
+    mob_data[i].yaw_store = yaw;
 
     int block_x = mobBlockCoord(new_x);
     int block_y = mobBlockCoord(new_y);
@@ -9290,11 +10609,16 @@ void handleServerTick (int64_t time_since_last_tick) {
     uint16_t block = getBlockAt2(block_x, block_y, block_z, mob_data[i].dimension);
     uint16_t block_above = getBlockAt2(block_x, block_y + 1, block_z, mob_data[i].dimension);
 
-    // Exit early if all movement was cancelled and not looking around
-    if (mob_data[i].look_timer == 0 &&
+    // Exit early only if nothing visible changed (position, body yaw, or head yaw)
+    uint8_t pending_looking = (mob_data[i].look_timer > 0);
+    uint8_t pending_head_yaw = pending_looking ? mob_data[i].look_yaw : yaw;
+    if (!pending_looking &&
         fabs(new_x - mob_data[i].x) < 0.001 &&
         fabs(new_z - mob_data[i].z) < 0.001 &&
-        fabs(new_y - mob_data[i].y) < 0.001) continue;
+        fabs(new_y - mob_data[i].y) < 0.001 &&
+        yaw == prev_yaw_store &&
+        mob_net_yaw[i] == yaw &&
+        mob_net_head_yaw[i] == pending_head_yaw) continue;
 
     // Prevent collisions with other mobs (using spatial hash).
     // Skip if the mob hasn't moved at all (common for resting roaming mobs).
@@ -9320,8 +10644,9 @@ void handleServerTick (int64_t time_since_last_tick) {
     ) hurtEntity(entity_id, -1, D_cactus, 4);
     #endif
 
-    // Footstep sounds when actually moving horizontally
-    if (is_close_to_player && !is_fish &&
+    // Footstep sounds when actually moving horizontally. Vanilla mob step
+    // sounds are quiet (volume 0.15) to avoid the loud "elephant on planks" effect.
+    if (is_close_to_player && !is_fish && !mob_in_water &&
         mob_data[i].type != E_CREEPER &&
         mob_data[i].type != E_ENDERMAN &&
         (fabs(new_x - old_x) > 0.0001 || fabs(new_z - old_z) > 0.0001) &&
@@ -9342,7 +10667,7 @@ void handleServerTick (int64_t time_since_last_tick) {
         default: break;
       }
       if (step_sound > 0) {
-        broadcastMobSound(entity_id, step_sound, step_cat, 1.0f, (float)(fast_rand() % 10 + 95) / 100.0f);
+        broadcastMobSound(entity_id, step_sound, step_cat, 0.15f, (float)(fast_rand() % 21 + 90) / 100.0f);
       }
     }
 
@@ -9353,25 +10678,20 @@ void handleServerTick (int64_t time_since_last_tick) {
 
     // Broadcast entity movement/rotation packets
     uint8_t mob_is_looking = (mob_data[i].look_timer > 0);
-    if (mob_is_looking ||
-        fabs(new_x - old_x) > 0.0001 ||
+    uint8_t moved = (fabs(new_x - old_x) > 0.0001 ||
         fabs(new_z - old_z) > 0.0001 ||
-        fabs(new_y - old_y) > 0.0001) {
-      uint8_t head_yaw = mob_is_looking ? mob_data[i].look_yaw : yaw;
-      for (int j = 0; j < MAX_PLAYERS; j ++) {
-        if (player_data[j].client_fd == -1) continue;
-        if (player_data[j].dimension != mob_data[i].dimension) continue;
-        if (!isClientInPlay(player_data[j].client_fd)) continue;
-        sc_teleportEntity (
-          player_data[j].client_fd, entity_id,
-          new_x, new_y, new_z,
-          yaw * 360 / 256, 0
-        );
-        sc_setHeadRotation(player_data[j].client_fd, entity_id, head_yaw);
-      }
+        fabs(new_y - old_y) > 0.0001);
+    if (mob_is_looking || moved || mob_net_yaw[i] != yaw ||
+        mob_net_head_yaw[i] != (mob_is_looking ? mob_data[i].look_yaw : yaw)) {
+      uint8_t body_yaw = (uint8_t)yaw;
+      uint8_t head_yaw = mob_is_looking ? mob_data[i].look_yaw : body_yaw;
+      broadcastMobMovement(i, new_x, new_y, new_z, body_yaw, head_yaw, moved);
     }
 
   }
+
+  updateMobTracking();
+  updatePlayerTracking();
 
   // Tick projectiles (arrows, ender pearls, etc.)
   for (int i = 0; i < MAX_PROJECTILES; i++) {
@@ -9379,6 +10699,42 @@ void handleServerTick (int64_t time_since_last_tick) {
     if (!p->active) continue;
 
     uint8_t is_arrow = p->type == E_ARROW;
+    uint8_t is_fireball = p->type == E_FIREBALL;
+    uint8_t is_hostile_proj = is_fireball || p->type == E_SMALL_FIREBALL || p->type == E_SHULKER_BULLET || p->type == E_WIND_CHARGE;
+    uint8_t is_player_throwable = p->type == E_SNOWBALL || p->type == E_EGG;
+
+    // Primed TNT: fuse, simple falling physics, periodic position sync.
+    if (p->type == E_TNT) {
+      if (p->fuse > 0) p->fuse--;
+      if (p->fuse == 0) {
+        removeProjectileFromClients(i, p->dimension);
+        p->active = 0;
+        tntExplosion(p->x, p->y, p->z, p->dimension);
+        continue;
+      }
+      double nvx = p->vx * 0.98;
+      double nvy = (p->vy - 0.04) * 0.98;
+      double nvz = p->vz * 0.98;
+      double nx = p->x + nvx, ny = p->y + nvy, nz = p->z + nvz;
+      uint8_t dim = p->dimension;
+      if (!isPassableBlock(getBlockAt2((int)floor(nx), (int)floor(p->y), (int)floor(nz), dim))) {
+        nx = p->x; nz = p->z; nvx = 0; nvz = 0;
+      }
+      uint8_t grounded = 0;
+      if (!isPassableBlock(getBlockAt2((int)floor(nx), (int)floor(ny), (int)floor(nz), dim))) {
+        if (nvy < 0) { ny = floor(ny) + 1.0; nvy = 0; grounded = 1; }
+        else { nvy = 0; ny = p->y; }
+      }
+      if (grounded) {
+        nvx *= 0.5; nvz *= 0.5;
+        if (fabs(nvx) < 0.0005) nvx = 0;
+        if (fabs(nvz) < 0.0005) nvz = 0;
+      }
+      p->x = nx; p->y = ny; p->z = nz;
+      p->vx = nvx; p->vy = nvy; p->vz = nvz;
+      broadcastProjectileMovement(i, p, 0, 0);
+      continue;
+    }
 
     if (is_arrow && p->stuck) {
       if (tryPickupStuckArrow(i, p)) continue;
@@ -9389,8 +10745,9 @@ void handleServerTick (int64_t time_since_last_tick) {
       continue;
     }
 
-    // Apply gravity
-    p->vy -= is_arrow ? 0.05 : 0.03;
+    // Apply gravity (fireballs and shulker bullets fly straight)
+    if (is_arrow) p->vy -= 0.05;
+    else if (p->type == E_ENDER_PEARL || is_player_throwable) p->vy -= 0.03;
 
     double start_x = p->x;
     double start_y = p->y;
@@ -9434,7 +10791,7 @@ void handleServerTick (int64_t time_since_last_tick) {
       last_passable_y = sy;
       last_passable_z = sz;
 
-      if (is_arrow && server_ticks - p->spawn_tick > 2) {
+      if ((is_arrow || is_hostile_proj || is_player_throwable) && server_ticks - p->spawn_tick > 2) {
         hit_entity = findArrowHitEntity(p, sx, sy, sz);
         if (hit_entity != 0) {
           new_x = sx;
@@ -9443,6 +10800,51 @@ void handleServerTick (int64_t time_since_last_tick) {
           break;
         }
       }
+    }
+
+    if (is_hostile_proj && hit_entity != 0) {
+      p->x = new_x; p->y = new_y; p->z = new_z;
+      if (is_fireball) {
+        fireballExplosion(new_x, new_y, new_z, p->dimension, 1.0f);
+      } else {
+        hurtEntity(hit_entity, -1, D_mob_projectile, p->damage == 0 ? 4 : p->damage);
+      }
+      removeProjectileFromClients(i, p->dimension);
+      p->active = 0;
+      continue;
+    }
+
+    if (is_hostile_proj && hit_block) {
+      p->x = new_x; p->y = new_y; p->z = new_z;
+      if (is_fireball) {
+        fireballExplosion(new_x, new_y, new_z, p->dimension, 1.0f);
+      }
+      removeProjectileFromClients(i, p->dimension);
+      p->active = 0;
+      continue;
+    }
+
+    if (is_player_throwable && hit_entity != 0) {
+      p->x = new_x; p->y = new_y; p->z = new_z;
+      if (hit_entity < 0 && p->type == E_SNOWBALL) {
+        int mi = -hit_entity - 2;
+        if (mi >= 0 && mi < MAX_MOBS && mob_data[mi].type == E_BLAZE) {
+          int attacker = -1;
+          if (p->owner_index >= 0 && p->owner_index < MAX_PLAYERS &&
+              player_data[p->owner_index].client_fd != -1) attacker = player_data[p->owner_index].client_fd;
+          hurtEntity(hit_entity, attacker, attacker > 0 ? D_player_attack : D_mob_projectile, 3);
+        }
+      }
+      removeProjectileFromClients(i, p->dimension);
+      p->active = 0;
+      continue;
+    }
+
+    if (is_player_throwable && hit_block) {
+      p->x = new_x; p->y = new_y; p->z = new_z;
+      removeProjectileFromClients(i, p->dimension);
+      p->active = 0;
+      continue;
     }
 
     if (is_arrow && hit_entity != 0) {
@@ -9475,7 +10877,7 @@ void handleServerTick (int64_t time_since_last_tick) {
       continue;
     }
 
-    if (hit_block) {
+    if (p->type == E_ENDER_PEARL && hit_block) {
       // Ender pearls teleport their owner to the last safe projectile position.
       PlayerData *owner = NULL;
       if (p->owner_index >= 0 && p->owner_index < MAX_PLAYERS)
@@ -9530,7 +10932,7 @@ void handleServerTick (int64_t time_since_last_tick) {
     p->vz *= 0.99;
 
     // Despawn old projectiles
-    uint32_t max_age = is_arrow ? 1200 : 6000;
+    uint32_t max_age = is_arrow ? 1200 : (p->type == E_ENDER_PEARL ? 6000 : 200);
     if (server_ticks - p->spawn_tick > max_age) {
       removeProjectileFromClients(i, p->dimension);
       p->active = 0;
@@ -9538,20 +10940,11 @@ void handleServerTick (int64_t time_since_last_tick) {
     }
 
     // Broadcast position update
-    float yaw = 0;
-    float pitch = 0;
-    if (is_arrow) projectileAngles(p->vx, p->vy, p->vz, &yaw, &pitch, NULL, NULL);
-
-    for (int j = 0; j < MAX_PLAYERS; j++) {
-      if (player_data[j].client_fd == -1) continue;
-      if (player_data[j].dimension != p->dimension) continue;
-      sc_teleportEntity(
-        player_data[j].client_fd,
-        projectileEntityId(i),
-        p->x, p->y, p->z,
-        yaw, pitch
-      );
-    }
+    uint8_t yaw_byte = 0;
+    uint8_t pitch_byte = 0;
+    if (is_arrow || is_hostile_proj)
+      projectileAngles(p->vx, p->vy, p->vz, NULL, NULL, &yaw_byte, &pitch_byte);
+    broadcastProjectileMovement(i, p, yaw_byte, pitch_byte);
   }
 
   // Tick XP orbs - movement towards players and collection
@@ -9570,8 +10963,9 @@ void handleServerTick (int64_t time_since_last_tick) {
       if (player->client_fd == -1) continue;
       if (player->flags & 0x20) { if (verbose_mode) terminal_ui_log("[DEBUG]  Player[%d] still loading (flags=0x%04X)", i, player->flags); continue; }
       if (verbose_mode)
-        terminal_ui_log("[DEBUG]  Calling spawnMobsAroundPlayer for player[%d] at (%.0f, %.0f, %.0f) dim=%d existing=%d",
-          i, (double)player->x, (double)player->y, (double)player->z, player->dimension, countMobsNearPlayer(player));
+        terminal_ui_log("[DEBUG]  Calling spawnMobsAroundPlayer for player[%d] at (%.0f, %.0f, %.0f) dim=%d hostile=%d passive=%d",
+          i, (double)player->x, (double)player->y, (double)player->z, player->dimension,
+          countMobsNearPlayerClass(player, 1), countMobsNearPlayerClass(player, 0));
       spawnMobsAroundPlayer(player);
     }
   }
@@ -9647,15 +11041,7 @@ void tickXpOrbs (void) {
 
         // Broadcast position update every few ticks to reduce packet spam
         if (xp_orb_data[i].age % 3 == 0) {
-          for (int j = 0; j < MAX_PLAYERS; j++) {
-            if (player_data[j].client_fd == -1) continue;
-            if (player_data[j].dimension != xp_orb_data[i].dimension) continue;
-            sc_teleportEntity(
-              player_data[j].client_fd, entity_id,
-              xp_orb_data[i].x, xp_orb_data[i].y, xp_orb_data[i].z,
-              0, 0
-            );
-          }
+          broadcastXpOrbPosition(i);
         }
       }
     }
@@ -9780,82 +11166,68 @@ static void updatePlayerStateTask(void* arg) {
     }
   }
 
-  // Process once-per-second state updates (no packet sending here)
-  if (server_ticks % (uint32_t)TICKS_PER_SECOND == 0) {
-    // Calculate lava damage (apply health change, packet sent separately)
-    uint8_t pdim = player->dimension;
-    uint16_t block = getBlockAt2(player->x, player->y, player->z, pdim);
-    if (block >= B_lava && block < B_lava + 4) {
-      if (player->health > 8) player->health -= 8;
-      else player->health = 0;
-    }
-    if (!(player->flags & 0x04) && getBlockAt2(player->x, player->y - 1, player->z, pdim) == B_magma_block) {
-      if (player->health > 1) player->health -= 1;
-      else player->health = 0;
-    }
-    // Campfire damage - standing inside a campfire
-    uint16_t cf_block = getBlockAt2(player->x, player->y, player->z, pdim);
-    if (cf_block == B_campfire || getBlockAt2(player->x, player->y - 1, player->z, pdim) == B_campfire) {
-      if (player->health > 1) player->health -= 1;
-      else player->health = 0;
-    }
-    #ifdef ENABLE_CACTUS_DAMAGE
-    // Calculate fire damage (apply health change, packet sent separately)
-    if (block == B_fire) {
-      if (player->health > 1) player->health -= 1;
-      else player->health = 0;
-    }
-
-    // Calculate cactus damage (apply health change, packet sent separately)
-    if (block == B_cactus ||
-        getBlockAt2(player->x + 1, player->y, player->z, pdim) == B_cactus ||
-        getBlockAt2(player->x - 1, player->y, player->z, pdim) == B_cactus ||
-        getBlockAt2(player->x, player->y, player->z + 1, pdim) == B_cactus ||
-        getBlockAt2(player->x, player->y, player->z - 1, pdim) == B_cactus) {
-      if (player->health > 4) player->health -= 4;
-      else player->health = 0;
-    }
-    #endif
-
-    // Drowning damage - deals 2 damage (1 heart) per second when air is depleted
-    if (player->air == 0) {
-      if (player->health > 2) player->health -= 2;
-      else player->health = 0;
-    }
-
-    // Starvation damage when hunger is 0 (update state only, packet sent separately)
-    if (player->hunger == 0 && player->health > 0) {
-      uint8_t diff = getConfiguredDifficulty();
-      if (diff == 1 && player->health > 10) {
-        player->health--;
-      } else if (diff == 2 && player->health > 1) {
-        player->health--;
-      } else if (diff == 3) {
-        player->health--;
-      }
-    }
-    // Natural regeneration (update state only, packet sent separately)
-  if (player->health < 20 && player->health != 0) {
-    uint8_t diff = getConfiguredDifficulty();
-    if (diff == 0) {
-      // Peaceful: regen 1 HP per second for free
-      player->health++;
-    } else if (player->hunger >= 18) {
-        if (player->saturation >= 600) {
-          player->saturation -= 600;
-          player->health++;
-        } else {
-          player->hunger--;
-          player->health++;
-        }
-      }
-    }
-  }
-
   free(task);
 }
 
 // Send packets for player updates (called from main thread after parallel state updates)
+static void applyPlayerEnvironmentalDamage(PlayerData *player) {
+  if (player->client_fd == -1) return;
+  if (player->flags & 0x20) return;
+  if (!isClientInPlay(player->client_fd)) return;
+
+  uint8_t pdim = player->dimension;
+  uint16_t block = getBlockAt2(player->x, player->y, player->z, pdim);
+  if (block >= B_lava && block < B_lava + 4) {
+    hurtEntity(player->client_fd, -1, D_lava, 8);
+  }
+  if (!(player->flags & 0x04) && getBlockAt2(player->x, player->y - 1, player->z, pdim) == B_magma_block) {
+    hurtEntity(player->client_fd, -1, D_hot_floor, 1);
+  }
+  if (block == B_campfire || getBlockAt2(player->x, player->y - 1, player->z, pdim) == B_campfire) {
+    hurtEntity(player->client_fd, -1, D_campfire, 1);
+  }
+  if (block == B_fire) {
+    hurtEntity(player->client_fd, -1, D_on_fire, 1);
+  }
+  #ifdef ENABLE_CACTUS_DAMAGE
+  if (block == B_cactus ||
+      getBlockAt2(player->x + 1, player->y, player->z, pdim) == B_cactus ||
+      getBlockAt2(player->x - 1, player->y, player->z, pdim) == B_cactus ||
+      getBlockAt2(player->x, player->y, player->z + 1, pdim) == B_cactus ||
+      getBlockAt2(player->x, player->y, player->z - 1, pdim) == B_cactus) {
+    hurtEntity(player->client_fd, -1, D_cactus, 4);
+  }
+  #endif
+  if (player->air == 0) {
+    hurtEntity(player->client_fd, -1, D_drown, 2);
+  }
+  if (player->hunger == 0 && player->health > 0) {
+    uint8_t diff = getConfiguredDifficulty();
+    if (diff == 1 && player->health > 10) {
+      hurtEntity(player->client_fd, -1, D_generic, 1);
+    } else if (diff == 2 && player->health > 1) {
+      hurtEntity(player->client_fd, -1, D_generic, 1);
+    } else if (diff == 3) {
+      hurtEntity(player->client_fd, -1, D_generic, 1);
+    }
+  }
+  if (!config.natural_regeneration) return;
+  if (player->health >= 20 || player->health == 0) return;
+  if (player->hunger < 18) return;
+  uint8_t diff = getConfiguredDifficulty();
+  if (diff == 0) {
+    player->health++;
+  } else {
+    if (player->saturation >= 600) {
+      player->saturation -= 600;
+      player->health++;
+    } else {
+      player->hunger--;
+      player->health++;
+    }
+  }
+}
+
 static void sendPlayerUpdatePackets(int64_t time_since_last_tick) {
   for (int i = 0; i < MAX_PLAYERS; i++) {
     PlayerData* player = &player_data[i];
@@ -9864,6 +11236,8 @@ static void sendPlayerUpdatePackets(int64_t time_since_last_tick) {
 
     // Send once-per-second packets
     if (server_ticks % (uint32_t)TICKS_PER_SECOND == 0) {
+      applyPlayerEnvironmentalDamage(player);
+      if (player->client_fd == -1) continue;
       sc_keepAlive(player->client_fd);
       sc_updateTime(player->client_fd, world_day_time);
       sc_setHealth(player->client_fd, player->health, player->hunger, player->saturation);

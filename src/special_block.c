@@ -286,7 +286,8 @@ uint8_t is_door_block(uint16_t block) {
         block == B_cherry_door ||
         block == B_dark_oak_door ||
         block == B_pale_oak_door ||
-        block == B_mangrove_door
+        block == B_mangrove_door ||
+        block == B_bamboo_door
     );
 }
 
@@ -307,7 +308,15 @@ uint8_t is_stair_block(uint16_t block) {
         block == B_stone_brick_stairs ||
         block == B_brick_stairs ||
         block == B_nether_brick_stairs ||
-        block == B_sandstone_stairs
+        block == B_sandstone_stairs ||
+        block == B_andesite_stairs ||
+        block == B_bamboo_stairs ||
+        block == B_crimson_stairs ||
+        block == B_diorite_stairs ||
+        block == B_granite_stairs ||
+        block == B_mossy_cobblestone_stairs ||
+        block == B_mossy_stone_brick_stairs ||
+        block == B_warped_stairs
     );
 }
 
@@ -328,7 +337,16 @@ uint8_t is_slab_block(uint16_t block) {
         block == B_stone_slab ||
         block == B_stone_brick_slab ||
         block == B_brick_slab ||
-        block == B_nether_brick_slab
+        block == B_nether_brick_slab ||
+        block == B_andesite_slab ||
+        block == B_bamboo_slab ||
+        block == B_crimson_slab ||
+        block == B_cut_sandstone_slab ||
+        block == B_diorite_slab ||
+        block == B_granite_slab ||
+        block == B_mossy_cobblestone_slab ||
+        block == B_mossy_stone_brick_slab ||
+        block == B_warped_slab
     );
 }
 
@@ -364,7 +382,8 @@ uint8_t is_fence_block(uint16_t block) {
         block == B_dark_oak_fence ||
         block == B_pale_oak_fence ||
         block == B_mangrove_fence ||
-        block == B_glass_pane
+        block == B_glass_pane ||
+        block == B_bamboo_fence
     );
 }
 
@@ -383,6 +402,48 @@ uint8_t is_bed_block(uint16_t block) {
 // Returns 1 for blocks that are full solid cubes (opaque, full collision box).
 // Used by fence connections, piston pushability, etc.
 // The rule: anything that isn't a known non-full shape is assumed full.
+uint8_t is_carpet_block(uint16_t block) {
+  return block == B_white_carpet || block == B_orange_carpet || block == B_magenta_carpet ||
+    block == B_light_blue_carpet || block == B_yellow_carpet || block == B_lime_carpet ||
+    block == B_pink_carpet || block == B_gray_carpet || block == B_light_gray_carpet ||
+    block == B_cyan_carpet || block == B_purple_carpet || block == B_blue_carpet ||
+    block == B_brown_carpet || block == B_green_carpet || block == B_red_carpet || block == B_black_carpet;
+}
+uint8_t is_pressure_plate_block(uint16_t block) {
+  return block == B_oak_pressure_plate || block == B_spruce_pressure_plate ||
+    block == B_acacia_pressure_plate || block == B_stone_pressure_plate ||
+    block == B_birch_pressure_plate || block == B_jungle_pressure_plate ||
+    block == B_dark_oak_pressure_plate || block == B_mangrove_pressure_plate ||
+    block == B_cherry_pressure_plate || block == B_pale_oak_pressure_plate ||
+    block == B_bamboo_pressure_plate || block == B_crimson_pressure_plate ||
+    block == B_warped_pressure_plate || block == B_polished_blackstone_pressure_plate ||
+    block == B_light_weighted_pressure_plate || block == B_heavy_weighted_pressure_plate;
+}
+uint8_t is_button_block(uint16_t block) {
+  return block == B_stone_button || block == B_oak_button || block == B_spruce_button ||
+    block == B_birch_button || block == B_jungle_button || block == B_acacia_button ||
+    block == B_dark_oak_button || block == B_mangrove_button || block == B_cherry_button ||
+    block == B_pale_oak_button || block == B_bamboo_button || block == B_crimson_button ||
+    block == B_warped_button || block == B_polished_blackstone_button;
+}
+uint8_t is_sign_block(uint16_t block) {
+  return block == B_oak_sign || block == B_spruce_sign || block == B_birch_sign ||
+    block == B_jungle_sign || block == B_acacia_sign || block == B_dark_oak_sign ||
+    block == B_mangrove_sign || block == B_cherry_sign || block == B_pale_oak_sign ||
+    block == B_bamboo_sign || block == B_crimson_sign || block == B_warped_sign;
+}
+uint8_t is_fence_gate_block(uint16_t block) {
+  return block == B_oak_fence_gate || block == B_spruce_fence_gate || block == B_birch_fence_gate ||
+    block == B_jungle_fence_gate || block == B_acacia_fence_gate || block == B_dark_oak_fence_gate ||
+    block == B_mangrove_fence_gate || block == B_cherry_fence_gate || block == B_pale_oak_fence_gate ||
+    block == B_bamboo_fence_gate || block == B_crimson_fence_gate || block == B_warped_fence_gate;
+}
+uint8_t is_wall_block(uint16_t block) {
+  return block == B_sandstone_wall || block == B_cobblestone_wall || block == B_stone_brick_wall ||
+    block == B_mossy_stone_brick_wall || block == B_mossy_cobblestone_wall || block == B_andesite_wall ||
+    block == B_diorite_wall || block == B_granite_wall || block == B_brick_wall;
+}
+
 uint8_t is_full_block(uint16_t block) {
     // Air and fluids
     if (block <= B_lava_6) return 0;
@@ -509,6 +570,23 @@ uint16_t get_trapdoor_state_id(uint16_t block, uint8_t open, uint8_t direction, 
     uint8_t tf = table_facing[direction];
     uint8_t idx = tf * 4 + half * 2 + open;
     return trapdoor_state_rows[row][idx];
+}
+
+uint16_t get_nether_portal_state_id(uint8_t axis_z) {
+    return block_palette[B_nether_portal] + (uint16_t)(axis_z & 1);
+}
+
+uint16_t portal_encode_state(uint8_t axis_z) {
+    return (uint16_t)(axis_z & 1);
+}
+
+uint16_t special_block_get_block(short x, uint8_t y, short z, uint8_t dimension) {
+    pthread_mutex_lock(&special_block_mutex);
+    int idx = find_entry_locked(x, y, z, dimension);
+    uint16_t block = 0;
+    if (idx >= 0) block = special_blocks[idx].block;
+    pthread_mutex_unlock(&special_block_mutex);
+    return block;
 }
 
 uint16_t get_oriented_state_id(uint16_t block, uint8_t direction) {

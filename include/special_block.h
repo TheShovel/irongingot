@@ -66,6 +66,10 @@
  *   Bit  2:     head part (0=foot, 1=head)
  *   Bit  3:     occupied (0=false, 1=true)
  *   Bits 4-15:  unused
+ *
+ * Nether portal (B_nether_portal):
+ *   Bit  0:     axis (0=x, 1=z)
+ *   Bits 1-15:  unused
  */
 
 /* Dynamically growing hash table for special block states */
@@ -113,6 +117,9 @@ uint16_t get_furnace_state_id(uint8_t direction, uint8_t lit);
 uint16_t get_fence_state_id(uint16_t block, uint8_t connections);
 uint16_t get_horizontal_state_id(uint16_t block, uint8_t direction);
 uint16_t get_bed_state_id(uint16_t block, uint8_t head, uint8_t occupied, uint8_t direction);
+uint16_t get_nether_portal_state_id(uint8_t axis_z);
+uint16_t portal_encode_state(uint8_t axis_z);
+uint16_t special_block_get_block(short x, uint8_t y, short z, uint8_t dimension);
 
 /* Block type queries */
 uint8_t is_door_block(uint16_t block);
@@ -121,6 +128,12 @@ uint8_t is_slab_block(uint16_t block);
 uint8_t is_trapdoor_block(uint16_t block);
 uint8_t is_oriented_block(uint16_t block);
 uint8_t is_fence_block(uint16_t block);
+uint8_t is_carpet_block(uint16_t block);
+uint8_t is_pressure_plate_block(uint16_t block);
+uint8_t is_button_block(uint16_t block);
+uint8_t is_sign_block(uint16_t block);
+uint8_t is_fence_gate_block(uint16_t block);
+uint8_t is_wall_block(uint16_t block);
 uint8_t is_horizontal_facing_block(uint16_t block);
 uint8_t is_bed_block(uint16_t block);
 uint8_t is_full_block(uint16_t block);

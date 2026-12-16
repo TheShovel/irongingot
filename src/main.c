@@ -5,6 +5,11 @@
 #include <errno.h>
 #include <math.h>
 #include <limits.h>
+#ifndef _WIN32
+#ifndef ESP_PLATFORM
+#include <poll.h>
+#endif
+#endif
 
 #ifndef CLOCK_REALTIME
 #define CLOCK_REALTIME 0
@@ -79,7 +84,39 @@ static void server_idle_backoff(void) {
   #elif defined(_WIN32)
     Sleep(1);
   #else
-    usleep(1000);  // 1ms: prevents busy-polling while keeping packet latency <1 tick
+    usleep(1000);
+  #endif
+}
+
+static void server_idle_wait(int server_fd, int *clients, int64_t last_tick_time) {
+  #if defined(ESP_PLATFORM)
+    (void)server_fd; (void)clients; (void)last_tick_time;
+    task_yield();
+  #elif defined(_WIN32)
+    (void)server_fd; (void)clients; (void)last_tick_time;
+    Sleep(1);
+  #else
+    struct pollfd pfds[MAX_PLAYERS + 1];
+    int nfds = 0;
+    pfds[nfds].fd = server_fd;
+    pfds[nfds].events = POLLIN;
+    pfds[nfds].revents = 0;
+    nfds++;
+    for (int i = 0; i < MAX_PLAYERS; i++) {
+      if (clients[i] == -1) continue;
+      pfds[nfds].fd = clients[i];
+      pfds[nfds].events = POLLIN;
+      pfds[nfds].revents = 0;
+      nfds++;
+    }
+    int64_t now = get_program_time();
+    int64_t remaining_us = (last_tick_time + TIME_BETWEEN_TICKS) - now;
+    if (remaining_us < 0) remaining_us = 0;
+    int timeout_ms = (int)((remaining_us + 999) / 1000);
+    if (timeout_ms < 1) timeout_ms = 1;
+    if (timeout_ms > 50) timeout_ms = 50;
+    if (nfds == 1) timeout_ms = 100; // no clients: wait for accept, wake instantly on connect
+    poll(pfds, (nfds_t)nfds, timeout_ms);
   #endif
 }
 
@@ -190,9 +227,9 @@ static void setChunkRetryCooldown(int x, int z, int64_t now_us) {
   entry->retry_after_us = now_us + CHUNK_RETRY_COOLDOWN_US;
 }
 
-static void streamChunksForPlayer(PlayerData *player) {
-  if (player->client_fd == -1) return;
-  if (player->flags & 0x20) return;  // still loading
+static int streamChunksForPlayer(PlayerData *player) {
+  if (player->client_fd == -1) return 0;
+  if (player->flags & 0x20) return 0;  // still loading
 
   // Verify client state is still valid
   ClientState *client_state = NULL;
@@ -202,16 +239,18 @@ static void streamChunksForPlayer(PlayerData *player) {
       break;
     }
   }
-  if (client_state == NULL) return;  // Client state was cleared
+  if (client_state == NULL) return 0;  // Client state was cleared
 
   int center_x = div_floor(player->x, 16);
   int center_z = div_floor(player->z, 16);
   int player_index = (int)(player - player_data);
 
-  if (player_index < 0 || player_index >= MAX_PLAYERS ||
+  int center_changed = (player_index < 0 || player_index >= MAX_PLAYERS ||
       chunk_stream_last_center_x[player_index] != center_x ||
       chunk_stream_last_center_z[player_index] != center_z ||
-      chunk_stream_last_dimension[player_index] != player->dimension) {
+      chunk_stream_last_dimension[player_index] != player->dimension);
+  int needed = center_changed;
+  if (center_changed) {
     clearDistantVisitedChunks(player, center_x, center_z, config.view_distance);
     if (player_index >= 0 && player_index < MAX_PLAYERS) {
       chunk_stream_last_center_x[player_index] = (short)center_x;
@@ -223,7 +262,7 @@ static void streamChunksForPlayer(PlayerData *player) {
   size_t chunk_backlog = get_client_send_queue_bytes(player->client_fd);
   if (chunk_backlog > (1024 * 1024)) {
     // Let queued chunk packets drain first.
-    return;
+    return 1;
   }
 
   int chunks_per_cycle = chunk_backlog > (512 * 1024) ? 4 : 10;
@@ -248,6 +287,7 @@ static void streamChunksForPlayer(PlayerData *player) {
         int check_x = center_x + dx;
         int check_z = center_z + dz;
         if (isChunkVisited(player, check_x, check_z)) continue;
+        needed = 1;
         if (isChunkInRetryCooldown(check_x, check_z, now_us)) {
           chunk_attempt_budget--;
           continue;
@@ -265,18 +305,20 @@ static void streamChunksForPlayer(PlayerData *player) {
       }
     }
   }
+  return needed;
 }
 
 static void* chunk_streamer_worker(void* arg) {
   (void)arg;
   while (chunk_streamer_running) {
     uint8_t active_players = 0;
+    uint8_t work_needed = 0;
     for (int i = 0; i < MAX_PLAYERS; i++) {
       if (player_data[i].client_fd == -1 || (player_data[i].flags & 0x20)) continue;
       active_players = 1;
-      streamChunksForPlayer(&player_data[i]);
+      if (streamChunksForPlayer(&player_data[i])) work_needed = 1;
     }
-    usleep(active_players ? 20000 : 100000);  // 20ms active, 100ms idle
+    usleep(active_players ? (work_needed ? 20000 : 60000) : 100000);
   }
   return NULL;
 }
@@ -373,7 +415,9 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
       } if (state == STATE_LOGIN) {
         uint8_t uuid[16];
         char name[16];
-        if (cs_loginStart(client_fd, uuid, name)) break;
+        int login_result = cs_loginStart(client_fd, uuid, name);
+        if (login_result == 2) { recv_count = 0; return; }
+        if (login_result) break;
         if (reservePlayerData(client_fd, uuid, name)) {
           recv_count = 0;
           return;
@@ -422,6 +466,7 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
         if (getPlayerData(client_fd, &player)) break;
 
         sc_loginPlay(client_fd, player->dimension);
+        sc_declareCommands(client_fd);
 
         // Send full client spawn sequence
         spawnPlayer(player);
@@ -519,12 +564,20 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
       }
       break;
 
+    case 0x06:
+      if (state == STATE_PLAY) cs_chat_command(client_fd);
+      break;
+
     case 0x08:
       if (state == STATE_PLAY) cs_chat(client_fd);
       break;
 
     case 0x09:
-      if (state == STATE_PLAY) cs_chat_command(client_fd);
+      // Chat Session Update: unused in offline mode
+      break;
+
+    case 0x0E:
+      if (state == STATE_PLAY) cs_tabComplete(client_fd);
       break;
 
     case 0x0A:
@@ -682,28 +735,8 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
             yaw = player->yaw * 180 / 127;
             pitch = player->pitch * 90 / 127;
           }
-          // Send current position data to all connected players in the same dimension
-          for (int i = 0; i < MAX_PLAYERS; i ++) {
-            if (player_data[i].client_fd == -1) continue;
-            if (player_data[i].flags & 0x20) continue;
-            if (player_data[i].client_fd == client_fd) continue;
-            if (player_data[i].dimension != player->dimension) continue;
-            // Find the client state for this player
-            uint8_t target_in_play = 0;
-            for (int k = 0; k < MAX_PLAYERS; k ++) {
-              if (client_states[k].client_fd == player_data[i].client_fd) {
-                target_in_play = (client_states[k].state == STATE_PLAY);
-                break;
-              }
-            }
-            if (!target_in_play) continue;
-            if (packet_id == 0x1F) {
-              sc_updateEntityRotation(player_data[i].client_fd, client_fd, player->yaw, player->pitch);
-            } else {
-              sc_teleportEntity(player_data[i].client_fd, client_fd, x, y, z, yaw, pitch);
-            }
-            sc_setHeadRotation(player_data[i].client_fd, client_fd, player->yaw);
-          }
+          // Broadcast relative movement to nearby same-dimension observers
+          broadcastPlayerMovement(player, x, y, z, yaw, pitch, packet_id == 0x1F);
         }
 
         // Don't continue if all we got was rotation data
@@ -876,6 +909,10 @@ int main (int argc, char **argv) {
   
   // Load config from file (if exists)
   load_config("server.conf");
+  load_whitelist(config.whitelist_file);
+  if (config.whitelist_enabled) {
+    terminal_ui_log("Whitelist enabled: %d entries", whitelist_count);
+  }
   
   // Update global variables from config
   strncpy(motd, config.motd, MOTD_MAX_LEN - 1);
@@ -1150,7 +1187,7 @@ int main (int argc, char **argv) {
       searched++;
     } while (searched < MAX_PLAYERS && clients[client_index] == -1);
     if (searched == MAX_PLAYERS && clients[client_index] == -1) {
-      server_idle_backoff();
+      server_idle_wait(server_fd, clients, last_tick_time);
       continue;
     }
 
@@ -1260,7 +1297,7 @@ int main (int argc, char **argv) {
           #endif
         ); i ++) {
           if (block_changes[i].block == 0xFF) continue;
-          if (block_changes[i].block == B_chest) i += 14;
+          if (block_changes[i].block == B_chest) i += 15;
           #ifdef ALLOW_DOORS
           if (isDoorBlock(block_changes[i].block)) { i += 2; continue; }
           #endif
@@ -1414,7 +1451,7 @@ int main (int argc, char **argv) {
       }
     }
 
-    if (!did_work) server_idle_backoff();
+    if (!did_work) server_idle_wait(server_fd, clients, last_tick_time);
 
   }
 

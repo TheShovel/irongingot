@@ -83,6 +83,8 @@ void init_config_defaults(void) {
   config.enable_commands = 1;
   config.fetch_skins_from_mojang = 1;
   config.safe_area_radius = 0;  // 0 = disabled by default
+  config.whitelist_enabled = 0;
+  strcpy(config.whitelist_file, "whitelist.txt");
 
   // Game rules (default to vanilla behavior)
   config.keep_inventory = 0;
@@ -242,6 +244,11 @@ int load_config(const char *filename) {
       if (config.safe_area_radius < 0) config.safe_area_radius = 0;
     } else if (strcmp(key, "fetch_skins_from_mojang") == 0) {
       config.fetch_skins_from_mojang = parse_bool(value);
+    } else if (strcmp(key, "whitelist_enabled") == 0) {
+      config.whitelist_enabled = parse_bool(value);
+    } else if (strcmp(key, "whitelist_file") == 0) {
+      strncpy(config.whitelist_file, value, sizeof(config.whitelist_file) - 1);
+      config.whitelist_file[sizeof(config.whitelist_file) - 1] = '\0';
     } else if (strcmp(key, "log_unknown_packets") == 0) {
       config.log_unknown_packets = parse_bool(value);
     } else if (strcmp(key, "log_length_discrepancy") == 0) {
@@ -355,6 +362,8 @@ int save_config(const char *filename) {
   fprintf(f, "enable_commands = %s\n", config.enable_commands ? "true" : "false");
   fprintf(f, "safe_area_radius = %d\n", config.safe_area_radius);
   fprintf(f, "fetch_skins_from_mojang = %s\n", config.fetch_skins_from_mojang ? "true" : "false");
+  fprintf(f, "whitelist_enabled = %s\n", config.whitelist_enabled ? "true" : "false");
+  fprintf(f, "whitelist_file = %s\n", config.whitelist_file);
   fprintf(f, "\n");
 
   fprintf(f, "# ============================================\n");
@@ -383,4 +392,28 @@ int save_config(const char *filename) {
   fclose(f);
   terminal_ui_log("Configuration saved to '%s'", filename);
   return 0;
+}
+
+void load_whitelist(const char *filename) {
+  whitelist_count = 0;
+  FILE *f = fopen(filename, "r");
+  if (!f) {
+    terminal_ui_log("Whitelist file '%s' not found", filename);
+    return;
+  }
+  char line[128];
+  while (fgets(line, sizeof(line), f) && whitelist_count < MAX_WHITELIST_ENTRIES) {
+    char *name = trim(line);
+    if (name[0] == '\0' || name[0] == '#') continue;
+    // Trim inline comments
+    char *hash = strchr(name, '#');
+    if (hash) *hash = '\0';
+    name = trim(name);
+    if (name[0] == '\0') continue;
+    strncpy(whitelist_names[whitelist_count], name, WHITELIST_NAME_LEN - 1);
+    whitelist_names[whitelist_count][WHITELIST_NAME_LEN - 1] = '\0';
+    whitelist_count++;
+  }
+  fclose(f);
+  terminal_ui_log("Loaded %d whitelist entries from '%s'", whitelist_count, filename);
 }

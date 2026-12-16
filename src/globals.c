@@ -138,3 +138,6 @@ void shutdown_global_thread_pool(void) {
     thread_pool_initialized = 0;
   }
 }
+
+char whitelist_names[MAX_WHITELIST_ENTRIES][WHITELIST_NAME_LEN];
+int whitelist_count = 0;

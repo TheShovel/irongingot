@@ -98,8 +98,8 @@ Before building, generate `include/registries.h` as described above, or use `./r
   - builds `irongingot-v<VERSION>-linux-arm64-musl.zip` when `zig` is available
   - builds `irongingot-v<VERSION>-windows.zip` when a MinGW cross-compiler is available
 - **Set release version:** `VERSION=1.2.3 ./build_all.sh`
-- **Linux x86_64 glibc only:** `./build.sh` — dynamically linked, ~30MB RAM usage
-- **Linux x86_64 musl only:** `./build.sh --musl` — statically linked, ~7MB RAM usage
+- **Linux x86_64 glibc only:** `./build.sh` — dynamically linked, ~6MB active PSS (~13MB RSS including shared libs)
+- **Linux x86_64 musl only:** `./build.sh --musl` — statically linked, ~1MB idle / ~4MB active RSS
 - **Windows native:** MSYS2 MINGW64 shell, install `mingw-w64-x86_64-gcc`, run `./build.sh`
 - **Windows 32-bit:** MSYS2 MINGW64 shell, install `mingw-w64-cross-gcc`, run `./build.sh --9x`
 
@@ -128,7 +128,7 @@ brand = irongingot
 Key options include:
 
 - **Performance:** `chunk_cache_size`, `tick_interval`, `broadcast_all_movement`
-- **Features:** `allow_chests`, `do_fluid_flow`, `enable_flight`, `allow_doors`
+- **Features:** `allow_chests`, `do_fluid_flow`, `enable_flight`, `allow_doors`, `whitelist_enabled`, `whitelist_file`
 - **World:** `view_distance`, `world_seed`, `infinite_block_changes`
 
 ## Non-Volatile Storage

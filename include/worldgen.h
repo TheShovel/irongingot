@@ -23,18 +23,12 @@ typedef struct {
   short x;
   uint8_t y;
   short z;
-  uint8_t variant;
-} ChunkFeature;
-
-typedef struct {
-  short x;
-  uint8_t y;
-  short z;
   uint8_t mob_type;
 } DungeonSpawnerInfo;
 
 uint32_t getChunkHash (short x, short z);
 uint8_t getChunkBiome (short x, short z);
+uint8_t getCachedChunkBiome (short x, short z);
 uint8_t getHeightAt (int x, int z);
 uint16_t getTerrainAt (int x, int y, int z, ChunkAnchor anchor);
 uint16_t getBlockAt (int x, int y, int z);
@@ -65,6 +59,7 @@ uint8_t getChunkEndBiome(short x, short z);
 uint8_t findNearestNetherStructure(int px, int pz, int radius, int *out_x, int *out_y, int *out_z, const char **out_name);
 
 void init_worldgen(void);
+void placeSaplingTreeBlocks(short x, uint8_t y, short z, uint16_t sapling_block);
 
 // Noise samplers
 extern OctavePerlinNoiseSampler surface_noise;

@@ -29,6 +29,7 @@
 #include "special_block.h"
 #include "creative_mode.h"
 #include "config.h"
+#include "terminal_ui.h"
 #include <math.h>
 
 #ifdef B_end_portal
@@ -131,6 +132,20 @@ static uint8_t isIntegerToken(const uint8_t *buffer, int start, int end) {
   }
 
   return true;
+}
+
+static void teleportPlayerWithAreaUpdate(int client_fd, PlayerData *player, int x, int y, int z) {
+  for (int i = 0; i < VISITED_HISTORY; i++) {
+    player->visited_x[i] = 32767;
+    player->visited_z[i] = 32767;
+  }
+  player->visited_next = 0;
+  short cx = (short)div_floor(x, 16);
+  short cz = (short)div_floor(z, 16);
+  sc_setCenterChunk(client_fd, cx, cz);
+  request_chunk_generation(cx, cz, player->dimension);
+  sc_synchronizePlayerPosition(client_fd, (double)x + 0.5, (double)y, (double)z + 0.5,
+    (float)player->yaw * 180.0f / 127.0f, (float)player->pitch * 90.0f / 127.0f);
 }
 
 static uint8_t isCommandBoundary(const uint8_t *buffer, int offset) {
@@ -327,6 +342,53 @@ int cs_handshake (int client_fd) {
   return 0;
 }
 
+static int whitelistNameMatches(const char *a, const char *b) {
+  while (*a && *b) {
+    if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+    a++; b++;
+  }
+  return *a == '\0' && *b == '\0';
+}
+
+static void rawWriteVarInt(uint8_t *buf, int *off, uint32_t value) {
+  while (1) {
+    if ((value & ~0x7Fu) == 0) {
+      buf[(*off)++] = (uint8_t)value;
+      return;
+    }
+    buf[(*off)++] = (uint8_t)((value & 0x7Fu) | 0x80u);
+    value >>= 7;
+  }
+}
+
+// Sends a Login Disconnect synchronously (before compression is enabled).
+static void sendLoginDisconnect(int client_fd, const char *message) {
+  char json[256];
+  int jlen = 0;
+  const char *prefix = "{\"text\":\"";
+  while (*prefix && jlen < (int)sizeof(json) - 4) json[jlen++] = *prefix++;
+  for (const char *p = message; *p && jlen < (int)sizeof(json) - 4; p++) {
+    if (*p == '"' || *p == '\\') {
+      if (jlen < (int)sizeof(json) - 5) json[jlen++] = '\\';
+    }
+    json[jlen++] = *p;
+  }
+  const char *suffix = "\"}";
+  while (*suffix && jlen < (int)sizeof(json) - 1) json[jlen++] = *suffix++;
+  json[jlen] = '\0';
+
+  uint8_t frame[512];
+  int off = 0;
+  int json_len_size = sizeVarInt((uint32_t)jlen);
+  int body_len = 1 + json_len_size + jlen; // packet id 0x00
+  rawWriteVarInt(frame, &off, (uint32_t)body_len);
+  frame[off++] = 0x00;
+  rawWriteVarInt(frame, &off, (uint32_t)jlen);
+  memcpy(frame + off, json, jlen);
+  off += jlen;
+  send_all(client_fd, frame, off);
+}
+
 // C->S Login Start
 int cs_loginStart (int client_fd, uint8_t *uuid, char *name) {
   printf("Received Login Start:\n");
@@ -342,6 +404,18 @@ int cs_loginStart (int client_fd, uint8_t *uuid, char *name) {
   printf("  Player UUID: ");
   for (int i = 0; i < 16; i ++) printf("%x", uuid[i]);
   printf("\n\n");
+
+  if (config.whitelist_enabled) {
+    int allowed = 0;
+    for (int i = 0; i < whitelist_count; i++) {
+      if (whitelistNameMatches(whitelist_names[i], name)) { allowed = 1; break; }
+    }
+    if (!allowed) {
+      terminal_ui_log("Rejected non-whitelisted player '%s'", name);
+      sendLoginDisconnect(client_fd, "You are not whitelisted on this server.");
+      return 2;
+    }
+  }
 
   return 0;
 }
@@ -526,6 +600,66 @@ int sc_loginPlay (int client_fd, uint8_t dimension) {
 
   return 0;
 
+}
+
+
+// S->C Declare Commands (0x10) - minimal Brigadier tree with greedy args for all chat commands
+int sc_declareCommands (int client_fd) {
+  static const char *cmds[] = {
+    "msg", "creative", "noclip", "gamemode", "difficulty", "give", "kill",
+    "heal", "feed", "gamerule", "help", "portal", "biome", "tp", "spawn",
+    "time", "timeset", "findbiome", "findstructure", "weather", "list", "seed"
+  };
+  int n = (int)(sizeof(cmds) / sizeof(cmds[0]));
+
+  startPacket(client_fd, 0x10);
+  writeVarInt(client_fd, 1 + 2 * n);
+
+  // Node 0: root
+  writeByte(client_fd, 0x00);
+  writeVarInt(client_fd, n);
+  for (int i = 0; i < n; i++) writeVarInt(client_fd, 1 + 2 * i);
+
+  // For each command: executable literal node + executable greedy string argument node
+  for (int i = 0; i < n; i++) {
+    int lit_idx = 1 + 2 * i;
+    int arg_idx = lit_idx + 1;
+
+    // Literal node (type=1, executable bit=2)
+    writeByte(client_fd, 0x05);
+    writeVarInt(client_fd, 1);
+    writeVarInt(client_fd, arg_idx);
+    int len = (int)strlen(cmds[i]);
+    writeVarInt(client_fd, len);
+    send_all(client_fd, cmds[i], len);
+
+    // Argument node (type=2, executable): brigadier:string greedy
+    writeByte(client_fd, 0x06);
+    writeVarInt(client_fd, 0);
+    const char *arg_name = "args";
+    writeVarInt(client_fd, 4);
+    send_all(client_fd, arg_name, 4);
+    writeVarInt(client_fd, 5); // brigadier:string
+    writeVarInt(client_fd, 2); // greedy phrase
+  }
+
+  writeVarInt(client_fd, 0); // root index
+  endPacket(client_fd);
+  return 0;
+}
+
+// C->S Tab Complete (0x0E)
+int cs_tabComplete (int client_fd) {
+  int tx = readVarInt(client_fd);
+  readStringN(client_fd, 32500);
+  // Respond with empty match list (prevents client hanging on Tab)
+  startPacket(client_fd, 0x0F);
+  writeVarInt(client_fd, tx);
+  writeVarInt(client_fd, 0);
+  writeVarInt(client_fd, 0);
+  writeVarInt(client_fd, 0);
+  endPacket(client_fd);
+  return 0;
 }
 
 // S->C Synchronize Player Position
@@ -941,7 +1075,60 @@ int sc_chunkDataAndUpdateLight (int client_fd, int _x, int _z, uint8_t dimension
   writeUint32(client_fd, _x);
   writeUint32(client_fd, _z);
 
-  writeVarInt(client_fd, 0); // omit heightmaps
+  // Heightmaps: prefixed array of { varint type, varint long count, packed i64 data }.
+  // Values are (highestOccupiedY - minY + 1); 9 bits per entry, 7 entries per long,
+  // 37 longs for 256 columns. Required for correct rain/snow collision.
+  {
+    uint16_t hm_world[256], hm_motion[256], hm_noleaves[256];
+    for (int i = 0; i < 256; i++) {
+      hm_world[i] = hm_motion[i] = hm_noleaves[i] = zero_min_y_dimension ? 0 : 64;
+    }
+    int min_y = zero_min_y_dimension ? 0 : -64;
+    for (int lz = 0; lz < 16; lz++) {
+      for (int lx = 0; lx < 16; lx++) {
+        int col_idx = lx + lz * 16;
+        uint8_t found = 0;
+        for (int s = terrain_sections - 1; s >= 0 && found != 7; s--) {
+          uint16_t *sec = cached_sections[s];
+          for (int dy = 15; dy >= 0 && found != 7; dy--) {
+            unsigned address = (unsigned)(lx + (lz << 4) + (dy << 8));
+            unsigned pidx = (address & ~7u) | (7u - (address & 7u));
+            uint16_t raw = sec[pidx];
+            uint16_t b = (raw & 0x8000) ? (raw & 0x1FF) : raw;
+            if (b == B_air) continue;
+            int world_y = s * 16 + dy;
+            uint16_t val = (uint16_t)(world_y - min_y + 1);
+            if (!(found & 1)) { hm_world[col_idx] = val; found |= 1; }
+            uint8_t is_fluid = (b >= B_water && b < B_water + 8) ||
+                               (b >= B_lava && b < B_lava + 4);
+            uint8_t is_solid_blocking = !isPassableBlock(b) && b != B_cactus;
+            if (!(found & 2) && (is_fluid || is_solid_blocking)) {
+              hm_motion[col_idx] = val; found |= 2;
+            }
+            if (!(found & 4) && (is_fluid || (is_solid_blocking && !isLeafBlock(b)))) {
+              hm_noleaves[col_idx] = val; found |= 4;
+            }
+          }
+        }
+      }
+    }
+    uint64_t hm_data[3][37];
+    memset(hm_data, 0, sizeof(hm_data));
+    for (int col = 0; col < 256; col++) {
+      int li = col / 7;
+      int sh = (col % 7) * 9;
+      hm_data[0][li] |= ((uint64_t)(hm_world[col] & 0x1FF)) << sh;
+      hm_data[1][li] |= ((uint64_t)(hm_motion[col] & 0x1FF)) << sh;
+      hm_data[2][li] |= ((uint64_t)(hm_noleaves[col] & 0x1FF)) << sh;
+    }
+    static const int hm_types[3] = { 1, 4, 5 }; // WORLD_SURFACE, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES
+    writeVarInt(client_fd, 3);
+    for (int k = 0; k < 3; k++) {
+      writeVarInt(client_fd, hm_types[k]);
+      writeVarInt(client_fd, 37);
+      for (int j = 0; j < 37; j++) writeUint64(client_fd, hm_data[k][j]);
+    }
+  }
 
   writeVarInt(client_fd, chunk_data_size);
   send_all(client_fd, data_buf, chunk_data_size);
@@ -1062,7 +1249,8 @@ int sc_chunkDataAndUpdateLight (int client_fd, int _x, int _z, uint8_t dimension
       !isStairBlock(block_changes_snapshot[i].block) &&
       !is_fence_block(block_changes_snapshot[i].block) &&
       !is_horizontal_facing_block(block_changes_snapshot[i].block) &&
-      !is_bed_block(block_changes_snapshot[i].block)
+      !is_bed_block(block_changes_snapshot[i].block) &&
+      block_changes_snapshot[i].block != B_nether_portal
       #ifdef ALLOW_DOORS
       && !isDoorBlock(block_changes_snapshot[i].block)
       && !isTrapdoorBlock(block_changes_snapshot[i].block)
@@ -1083,6 +1271,19 @@ int sc_chunkDataAndUpdateLight (int client_fd, int _x, int _z, uint8_t dimension
         i += 15;
       } else if (isStairBlock(block_changes_snapshot[i].block) || block_changes_snapshot[i].block == B_furnace || block_changes_snapshot[i].block == B_lantern) i += 1;
       else if (isDoorBlock(block_changes_snapshot[i].block)) i += 2;
+      continue;
+    }
+
+    if (block_changes_snapshot[i].block == B_nether_portal) {
+      uint8_t axis_z = getOrInferNetherPortalAxis(
+        block_changes_snapshot[i].x,
+        (uint8_t)block_changes_snapshot[i].y,
+        block_changes_snapshot[i].z,
+        block_changes_snapshot[i].dimension
+      );
+      sc_blockUpdateState(client_fd,
+        block_changes_snapshot[i].x, block_changes_snapshot[i].y, block_changes_snapshot[i].z,
+        get_nether_portal_state_id(axis_z));
       continue;
     }
 
@@ -1295,9 +1496,22 @@ int sc_setContainerSlot (int client_fd, int window_id, uint16_t slot, uint8_t co
   if (count > 0 && isDamageableItem(item)) {
     PlayerData *player;
     if (!getPlayerData(client_fd, &player)) {
-      uint8_t server_slot = clientSlotToServerSlot(window_id == -2 ? 0 : window_id, slot);
-      if (server_slot <= 40) damage = player->inventory_damage[server_slot];
-      else if (window_id != 2 && server_slot >= 41 && server_slot < 50) damage = player->craft_damage[server_slot - 41];
+      if (window_id == 2 && slot <= 26) {
+        if (player->craft_items[0] == 0xFFFF) {
+          damage = player->ender_chest_damage[slot];
+        } else {
+          int chest_idx = -1;
+          memcpy(&chest_idx, player->craft_items, sizeof(chest_idx));
+          if (chest_idx >= 0 && chest_idx < block_changes_count) {
+            uint8_t *base = (uint8_t *)&block_changes[chest_idx + 1];
+            memcpy(&damage, base + slot * 5 + 3, 2);
+          }
+        }
+      } else {
+        uint8_t server_slot = clientSlotToServerSlot(window_id == -2 ? 0 : window_id, slot);
+        if (server_slot <= 40) damage = player->inventory_damage[server_slot];
+        else if (window_id != 2 && server_slot >= 41 && server_slot < 50) damage = player->craft_damage[server_slot - 41];
+      }
     }
   }
   writeItemSlotWithDamage(client_fd, count, item, damage);
@@ -1587,6 +1801,185 @@ static void reconcileSlotDamages(
   }
 }
 
+
+// ---- Authoritative slot access for container clicks ----
+#define CLICK_SLOT_INV 1
+#define CLICK_SLOT_CRAFT 2
+#define CLICK_SLOT_CHEST 3
+#define CLICK_SLOT_ENDER 4
+
+typedef struct {
+  uint8_t valid;
+  uint8_t kind;
+  int index;
+  uint16_t item;
+  uint8_t count;
+  uint16_t damage;
+  uint64_t uid;
+} ClickSlotState;
+
+static void readChestSlotBytes(uint8_t *base, int slot, uint16_t *item, uint8_t *count, uint16_t *damage) {
+  memcpy(item, base + slot * 5, 2);
+  memcpy(count, base + slot * 5 + 2, 1);
+  memcpy(damage, base + slot * 5 + 3, 2);
+}
+
+static void writeChestSlotBytes(uint8_t *base, int slot, uint16_t item, uint8_t count, uint16_t damage) {
+  memcpy(base + slot * 5, &item, 2);
+  memcpy(base + slot * 5 + 2, &count, 1);
+  memcpy(base + slot * 5 + 3, &damage, 2);
+}
+
+static uint8_t resolveClickSlotState(PlayerData *player, int window_id, int16_t client_slot,
+    int chest_idx, uint8_t is_ender, ClickSlotState *out) {
+  memset(out, 0, sizeof(*out));
+  out->index = -1;
+  if (client_slot < 0) return 0;
+
+  if (window_id == 0) {
+    if (client_slot == 0) return 0; // crafting result handled separately
+    uint8_t s = clientSlotToServerSlot(0, (uint8_t)client_slot);
+    if (s <= 40) {
+      out->valid = 1; out->kind = CLICK_SLOT_INV; out->index = s;
+      out->item = player->inventory_items[s];
+      out->count = player->inventory_count[s];
+      out->damage = player->inventory_damage[s];
+      out->uid = player->item_uid[s];
+      return 1;
+    }
+    if (s >= 41 && s <= 49) {
+      int ci = s - 41;
+      out->valid = 1; out->kind = CLICK_SLOT_CRAFT; out->index = ci;
+      out->item = player->craft_items[ci];
+      out->count = player->craft_count[ci];
+      out->damage = player->craft_damage[ci];
+      out->uid = player->craft_uid[ci];
+      return 1;
+    }
+    return 0;
+  }
+
+  if (window_id == 2) {
+    if (client_slot <= 26) {
+      if (is_ender) {
+        out->valid = 1; out->kind = CLICK_SLOT_ENDER; out->index = client_slot;
+        out->item = player->ender_chest_items[client_slot];
+        out->count = player->ender_chest_count[client_slot];
+        out->damage = player->ender_chest_damage[client_slot];
+      } else if (chest_idx >= 0 && chest_idx < block_changes_count) {
+        out->valid = 1; out->kind = CLICK_SLOT_CHEST; out->index = client_slot;
+        uint8_t *base = (uint8_t *)&block_changes[chest_idx + 1];
+        readChestSlotBytes(base, client_slot, &out->item, &out->count, &out->damage);
+      }
+      return out->valid;
+    }
+    if (client_slot >= 27 && client_slot <= 62) {
+      uint8_t s = clientSlotToServerSlot(2, (uint8_t)client_slot);
+      if (s <= 40) {
+        out->valid = 1; out->kind = CLICK_SLOT_INV; out->index = s;
+        out->item = player->inventory_items[s];
+        out->count = player->inventory_count[s];
+        out->damage = player->inventory_damage[s];
+        out->uid = player->item_uid[s];
+        return 1;
+      }
+    }
+    return 0;
+  }
+
+  if (window_id == 12) {
+    if (client_slot == 0) return 0; // result
+    if (client_slot >= 1 && client_slot <= 9) {
+      int ci = client_slot - 1;
+      out->valid = 1; out->kind = CLICK_SLOT_CRAFT; out->index = ci;
+      out->item = player->craft_items[ci];
+      out->count = player->craft_count[ci];
+      out->damage = player->craft_damage[ci];
+      out->uid = player->craft_uid[ci];
+      return 1;
+    }
+    if (client_slot >= 10 && client_slot <= 45) {
+      uint8_t s = clientSlotToServerSlot(12, (uint8_t)client_slot);
+      if (s <= 40) {
+        out->valid = 1; out->kind = CLICK_SLOT_INV; out->index = s;
+        out->item = player->inventory_items[s];
+        out->count = player->inventory_count[s];
+        out->damage = player->inventory_damage[s];
+        out->uid = player->item_uid[s];
+        return 1;
+      }
+    }
+    return 0;
+  }
+
+  return 0;
+}
+
+static int clientSlotForClickState(int window_id, ClickSlotState *st) {
+  if (st->kind == CLICK_SLOT_CHEST || st->kind == CLICK_SLOT_ENDER)
+    return (window_id == 2) ? st->index : -1;
+  if (st->kind == CLICK_SLOT_CRAFT) {
+    if (window_id == 0) {
+      static const int map[9] = { 1, 2, -1, 3, 4, -1, -1, -1, -1 };
+      return (st->index >= 0 && st->index < 9) ? map[st->index] : -1;
+    }
+    if (window_id == 12) return st->index + 1;
+  }
+  if (st->kind == CLICK_SLOT_INV) {
+    if (window_id == 0) return serverSlotToClientSlot(0, (uint8_t)st->index);
+    if (window_id == 12) return serverSlotToClientSlot(12, (uint8_t)st->index);
+    if (window_id == 2) {
+      if (st->index <= 8) return 54 + st->index;
+      if (st->index <= 35) return st->index + 18;
+      return -1;
+    }
+  }
+  return -1;
+}
+
+static void writeClickSlotState(PlayerData *player, int window_id, int chest_idx, uint8_t is_ender,
+    ClickSlotState *st, int client_fd, uint8_t *equipment_dirty) {
+  if (st->count == 0 || st->item == 0) {
+    st->item = 0; st->count = 0; st->damage = 0; st->uid = 0;
+  } else if (!isDamageableItem(st->item)) {
+    st->damage = 0; st->uid = 0;
+  }
+
+  if (st->kind == CLICK_SLOT_INV) {
+    int i = st->index;
+    player->inventory_items[i] = st->item;
+    player->inventory_count[i] = st->count;
+    player->inventory_damage[i] = st->damage;
+    player->item_uid[i] = st->uid;
+    if (i == player->hotbar || i == 40 || (i >= 36 && i <= 39)) *equipment_dirty = 1;
+  } else if (st->kind == CLICK_SLOT_CRAFT) {
+    int i = st->index;
+    player->craft_items[i] = st->item;
+    player->craft_count[i] = st->count;
+    player->craft_damage[i] = st->damage;
+    player->craft_uid[i] = st->uid;
+  } else if (st->kind == CLICK_SLOT_ENDER) {
+    int i = st->index;
+    player->ender_chest_items[i] = st->item;
+    player->ender_chest_count[i] = st->count;
+    player->ender_chest_damage[i] = st->damage;
+  } else if (st->kind == CLICK_SLOT_CHEST) {
+    if (chest_idx >= 0 && chest_idx < block_changes_count) {
+      uint8_t *base = (uint8_t *)&block_changes[chest_idx + 1];
+      writeChestSlotBytes(base, st->index, st->item, st->count, st->damage);
+      broadcastChestUpdate(client_fd, chest_idx, st->item, st->count, (uint8_t)st->index);
+    }
+  }
+
+  int cslot = clientSlotForClickState(window_id, st);
+  if (cslot >= 0 && st->kind != CLICK_SLOT_CHEST) {
+    sc_setContainerSlotWithDamage(client_fd, window_id, (uint16_t)cslot, st->count, st->item, st->damage);
+  } else if (cslot >= 0 && st->kind == CLICK_SLOT_CHEST) {
+    // broadcastChestUpdate may skip if no viewers matched; always sync the actor.
+    sc_setContainerSlotWithDamage(client_fd, window_id, (uint16_t)cslot, st->count, st->item, st->damage);
+  }
+}
+
 // C->S Click Container
 int cs_clickContainer (int client_fd) {
 
@@ -1615,7 +2008,8 @@ int cs_clickContainer (int client_fd) {
   memcpy(before_craft_items, player->craft_items, sizeof(before_craft_items));
   memcpy(before_craft_count, player->craft_count, sizeof(before_craft_count));
   memcpy(before_craft_damage, player->craft_damage, sizeof(before_craft_damage));
-uint16_t cursor_damage = player->cursor_damage;
+  uint16_t cursor_damage = player->cursor_damage;
+  uint8_t server_cursor_authoritative = 0;
   uint16_t before_cursor_item = player->flagval_16;
   uint8_t before_cursor_count = player->flagval_8;
   uint16_t before_cursor_damage = player->cursor_damage;
@@ -1727,130 +2121,116 @@ uint16_t cursor_damage = player->cursor_damage;
     apply_changes = false;
   }
 
-  // Server-side click handling for mode=0 (standard click).
-  // Computes the correct slot/cursor state from click parameters alone,
-  // ignoring the client's slot changes which may be stale from rapid clicks.
+  // Server-side click handling for mode=0 (standard click) across player
+  // inventory, chests/barrels/ender chests, and crafting grids. Fully
+  // authoritative so durability/damage and UIDs can never desync or swap
+  // between identical items.
   uint8_t craft = false;
-  if (mode == 0 && clicked_slot != -999 && apply_changes && window_id == 0) {
-    uint8_t s_slot = clientSlotToServerSlot(0, (uint8_t)clicked_slot);
-    uint16_t *slot_item, *slot_damage;
-    uint64_t *slot_uid;
-    uint8_t *slot_count;
-    if (s_slot <= 40) {
-      slot_item = &player->inventory_items[s_slot];
-      slot_count = &player->inventory_count[s_slot];
-      slot_damage = &player->inventory_damage[s_slot];
-      slot_uid = &player->item_uid[s_slot];
-    } else if (s_slot >= 41 && s_slot <= 49) {
-      uint8_t ci = s_slot - 41;
-      slot_item = &player->craft_items[ci];
-      slot_count = &player->craft_count[ci];
-      slot_damage = &player->craft_damage[ci];
-      slot_uid = &player->craft_uid[ci];
-    } else {
-      s_slot = 255;
+  if (mode == 0 && clicked_slot != -999 && apply_changes &&
+      (window_id == 0 || window_id == 2 || window_id == 12)) {
+    int click_chest_idx = -1;
+    uint8_t click_is_ender = 0;
+    #ifdef ALLOW_CHESTS
+    if (window_id == 2) {
+      memcpy(&click_chest_idx, player->craft_items, sizeof(click_chest_idx));
+      if (click_chest_idx >= 0 && click_chest_idx < block_changes_count &&
+          (block_changes[click_chest_idx].block == B_chest || block_changes[click_chest_idx].block == B_barrel)) {
+        click_is_ender = 0;
+      } else {
+        click_is_ender = 1;
+        click_chest_idx = -1;
+      }
     }
+    #endif
 
-    if (s_slot != 255 && *slot_count > 0 && *slot_item != 0) {
-      uint8_t max_stack = getItemStackSize(*slot_item);
-      if (max_stack == 0) max_stack = 64;
+    ClickSlotState cs;
+    if (resolveClickSlotState(player, window_id, clicked_slot, click_chest_idx, click_is_ender, &cs)) {
       uint16_t cur_item = player->flagval_16;
       uint8_t cur_count = player->flagval_8;
       uint16_t cur_damage = player->cursor_damage;
       uint64_t cur_uid = player->cursor_uid;
 
-      if (cur_count == 0 || cur_item == 0) {
-        // --- Cursor empty: pick up from slot ---
-        if (button == 0) {
-          // Left click: pick up entire stack
-          player->flagval_16 = *slot_item;
-          player->flagval_8 = *slot_count;
-          player->cursor_damage = *slot_damage;
-          player->cursor_uid = *slot_uid;
-          *slot_item = 0;
-          *slot_count = 0;
-          *slot_damage = 0;
-          *slot_uid = 0;
-        } else {
-          // Right click: pick up half
-          uint8_t half = (*slot_count + 1) / 2;
-          player->flagval_16 = *slot_item;
-          player->flagval_8 = half;
-          player->cursor_damage = (half == *slot_count) ? *slot_damage : 0;
-          player->cursor_uid = (half == *slot_count) ? *slot_uid : 0;
-          *slot_count -= half;
-          if (*slot_count == 0) { *slot_item = 0; *slot_damage = 0; }
-        }
-      } else if (cur_item == *slot_item) {
-        // --- Same item type: merge stacks ---
-        uint8_t space = max_stack - *slot_count;
-        if (space > 0) {
-          uint8_t move = cur_count < space ? cur_count : space;
-          *slot_count += move;
-          cur_count -= move;
-          if (cur_count == 0) {
-            cur_item = 0;
-            cur_damage = 0;
+      if (cs.count > 0 && cs.item != 0) {
+        uint8_t max_stack = getItemStackSize(cs.item);
+        if (max_stack == 0) max_stack = 64;
+        uint8_t same_components = (cur_item == cs.item) &&
+          (!isDamageableItem(cur_item) || cur_damage == cs.damage);
+
+        if (cur_count == 0 || cur_item == 0) {
+          // Pick up from slot
+          if (button == 0) {
+            cur_item = cs.item;
+            cur_count = cs.count;
+            cur_damage = cs.damage;
+            cur_uid = cs.uid;
+            cs.item = 0; cs.count = 0; cs.damage = 0; cs.uid = 0;
+          } else {
+            uint8_t half = (uint8_t)((cs.count + 1) / 2);
+            cur_item = cs.item;
+            cur_count = half;
+            if (half == cs.count) {
+              cur_damage = cs.damage;
+              cur_uid = cs.uid;
+              cs.item = 0; cs.count = 0; cs.damage = 0; cs.uid = 0;
+            } else {
+              cur_damage = 0;
+              cur_uid = isDamageableItem(cur_item) ? ++next_item_uid : 0;
+              cs.count -= half;
+            }
           }
-          player->flagval_16 = cur_item;
-          player->flagval_8 = cur_count;
-          player->cursor_damage = cur_damage;
+        } else if (same_components) {
+          uint8_t space = (uint8_t)(max_stack - cs.count);
+          if (space > 0) {
+            uint8_t move = (button == 0) ? (cur_count < space ? cur_count : space) : 1;
+            if (move > cur_count) move = cur_count;
+            cs.count += move;
+            cur_count -= move;
+            if (cur_count == 0) {
+              cur_item = 0; cur_damage = 0; cur_uid = 0;
+            } else if (cs.uid == 0) {
+              cs.uid = cur_uid;
+            }
+          } else if (button == 0) {
+            // Swap stacks (left click)
+            uint16_t ti = cur_item; uint8_t tc = cur_count; uint16_t td = cur_damage; uint64_t tu = cur_uid;
+            cur_item = cs.item; cur_count = cs.count; cur_damage = cs.damage; cur_uid = cs.uid;
+            cs.item = ti; cs.count = tc; cs.damage = td; cs.uid = tu;
+          }
         } else if (button == 0) {
-          // Slot is full, swap on left click
-          goto mode0_swap;
-        } else {
-          // Right-click on full slot of same type: also swap for tools
-          goto mode0_swap;
+          // Different items/durability: swap stacks
+          uint16_t ti = cur_item; uint8_t tc = cur_count; uint16_t td = cur_damage; uint64_t tu = cur_uid;
+          cur_item = cs.item; cur_count = cs.count; cur_damage = cs.damage; cur_uid = cs.uid;
+          cs.item = ti; cs.count = tc; cs.damage = td; cs.uid = tu;
         }
-      } else if (button == 0) {
-        // --- Different item: swap (left click only) ---
-mode0_swap:
-        player->flagval_16 = *slot_item;
-        player->flagval_8 = *slot_count;
-        player->cursor_damage = *slot_damage;
-        player->cursor_uid = *slot_uid;
-        *slot_item = cur_item;
-        *slot_count = cur_count;
-        *slot_damage = cur_damage;
-        *slot_uid = cur_uid;
-      }
-    } else if (s_slot != 255) {
-      // Slot is empty: place cursor into slot
-      uint16_t cur_item = player->flagval_16;
-      uint8_t cur_count = player->flagval_8;
-      uint16_t cur_damage = player->cursor_damage;
-      uint64_t cur_uid = player->cursor_uid;
-      if (cur_count > 0 && cur_item != 0) {
-        if (button == 0 || button == 1) {
+      } else {
+        // Empty slot: place cursor into slot
+        if (cur_count > 0 && cur_item != 0 && (button == 0 || button == 1)) {
           uint8_t place = (button == 0) ? cur_count : 1;
-          *slot_item = cur_item;
-          *slot_count = place;
-          *slot_damage = (place == cur_count) ? cur_damage : 0;
-          *slot_uid = (place == cur_count) ? cur_uid : ++next_item_uid;
-          cur_count -= place;
-          if (cur_count == 0) { cur_item = 0; cur_damage = 0; }
-          player->flagval_16 = cur_item;
-          player->flagval_8 = cur_count;
-          player->cursor_damage = cur_damage;
+          cs.item = cur_item;
+          cs.count = place;
+          if (place == cur_count) {
+            cs.damage = cur_damage;
+            cs.uid = cur_uid;
+            cur_count = 0; cur_item = 0; cur_damage = 0; cur_uid = 0;
+          } else {
+            cs.damage = 0;
+            cs.uid = isDamageableItem(cur_item) ? ++next_item_uid : 0;
+            cur_count -= place;
+          }
         }
       }
-    }
 
-    // Sync slot to client with correct damage
-    if (s_slot != 255 && s_slot <= 40) {
-      sc_setContainerSlot(client_fd, window_id, (uint16_t)clicked_slot,
-        player->inventory_count[s_slot], player->inventory_items[s_slot]);
-      if (s_slot == player->hotbar || s_slot == 40 || (s_slot >= 36 && s_slot <= 39))
-        equipment_dirty = true;
-    } else if (s_slot >= 41 && s_slot <= 49) {
-      sc_setContainerSlot(client_fd, window_id, (uint16_t)clicked_slot,
-        *slot_count, *slot_item);
-      craft = true;
+      player->flagval_16 = cur_item;
+      player->flagval_8 = cur_count;
+      player->cursor_damage = cur_damage;
+      player->cursor_uid = cur_uid;
+
+      writeClickSlotState(player, window_id, click_chest_idx, click_is_ender, &cs, client_fd, &equipment_dirty);
+      sc_setCursorItemWithDamage(client_fd, player->flagval_16, player->flagval_8, player->cursor_damage);
+      if (cs.kind == CLICK_SLOT_CRAFT) craft = true;
+      server_cursor_authoritative = 1;
+      apply_changes = false;
     }
-    // Only skip client-slot-change processing when we actually handled a slot.
-    // s_slot == 255 means the output slot was clicked — leave apply_changes
-    // alone so ingredient consumption and output recalculation still happen.
-    if (s_slot != 255) apply_changes = false;
   }
 
   uint8_t slot, count, present;
@@ -2173,7 +2553,9 @@ skip_normal_processing:
     skipHashedSlotComponents(client_fd);
   }
 
-  if (mode == 0 && clicked_slot == -999) {
+  if (server_cursor_authoritative) {
+    // Already computed and synced cursor state server-side.
+  } else if (mode == 0 && clicked_slot == -999) {
     // Manual drop handler already set flagval_16/flagval_8/cursor_damage
     // Packet cursor is stale — trust server state and sync it back to client
     player->cursor_damage = 0;
@@ -2243,7 +2625,7 @@ skip_normal_processing:
     }
   }
 
-  if (apply_changes && equipment_dirty) broadcastPlayerEquipment(player);
+  if ((apply_changes || server_cursor_authoritative) && equipment_dirty) broadcastPlayerEquipment(player);
 
   return 0;
 
@@ -2811,6 +3193,32 @@ int sc_teleportEntity (
 }
 
 // S->C Set Head Rotation
+// S->C Move Entity Pos (0x2E): relative fixed-point delta in 1/4096 blocks
+int sc_moveEntityPos (int client_fd, int id, int16_t dx, int16_t dy, int16_t dz) {
+  startPacket(client_fd, 0x2E);
+  writeVarInt(client_fd, id);
+  writeInt16(client_fd, dx);
+  writeInt16(client_fd, dy);
+  writeInt16(client_fd, dz);
+  writeByte(client_fd, 1);
+  endPacket(client_fd);
+  return 0;
+}
+
+// S->C Move Entity Pos + Rotation (0x2F)
+int sc_moveEntityPosRot (int client_fd, int id, int16_t dx, int16_t dy, int16_t dz, uint8_t yaw, uint8_t pitch) {
+  startPacket(client_fd, 0x2F);
+  writeVarInt(client_fd, id);
+  writeInt16(client_fd, dx);
+  writeInt16(client_fd, dy);
+  writeInt16(client_fd, dz);
+  writeByte(client_fd, yaw);
+  writeByte(client_fd, pitch);
+  writeByte(client_fd, 1);
+  endPacket(client_fd);
+  return 0;
+}
+
 int sc_setHeadRotation (int client_fd, int id, uint8_t yaw) {
 
   startPacket(client_fd, 0x4C);
@@ -3466,6 +3874,8 @@ int cs_chat (int client_fd) {
     "  /give [player] <item_name> [count] - Give items\n"
     "  /time set <ticks|day|noon|night|midnight> - Set world time\n"
     "  /weather <clear|rain|thunder> - Set world weather\n"
+    "  /list - List online players\n"
+    "  /seed - Show the configured world seed\n"
     "  /kill [player] - Kill a player\n"
     "  /heal [player] - Restore health\n"
     "  /feed [player] - Restore hunger\n"
@@ -3479,6 +3889,31 @@ int cs_chat (int client_fd) {
     "  !findstructure [radius] - Find nearest nether structure\n"
     "  /help - Show this help message";
     sc_systemChat(client_fd, (char *)help_msg, (uint16_t)sizeof(help_msg) - 1);
+    goto cleanup;
+  }
+
+  // !list - List online players
+  if (!strncmp((char *)recv_buffer, "!list", 5) && isCommandBoundary(recv_buffer, 5)) {
+    char resp[512];
+    int pos = snprintf(resp, sizeof(resp), "\xC2\xA7""7Online players: \xC2\xA7""f");
+    int online = 0;
+    for (int i = 0; i < MAX_PLAYERS; i++) {
+      if (player_data[i].client_fd == -1) continue;
+      if (player_data[i].flags & 0x20) continue;
+      int n = snprintf(resp + pos, sizeof(resp) - pos, "%s%s", online ? ", " : "", player_data[i].name);
+      if (n > 0) pos += n;
+      if (pos >= (int)sizeof(resp) - 1) break;
+      online++;
+    }
+    sc_systemChat(client_fd, resp, (uint16_t)pos);
+    goto cleanup;
+  }
+
+  // !seed - Show configured world seed
+  if (!strncmp((char *)recv_buffer, "!seed", 5) && isCommandBoundary(recv_buffer, 5)) {
+    char resp[128];
+    int len = snprintf(resp, sizeof(resp), "\xC2\xA7""7World seed: \xC2\xA7""f%u", (unsigned int)config.world_seed);
+    sc_systemChat(client_fd, resp, (uint16_t)len);
     goto cleanup;
   }
 
@@ -3510,10 +3945,12 @@ int cs_chat (int client_fd) {
       makeBlockChange(px + 3 + ox, py + h, pz + oz, B_obsidian, dim);
     }
 
-    // Fill interior with portal blocks
+    // Fill interior with portal blocks (frame runs along X, so axis=x)
     for (int w = 1; w < 3; w++)
-      for (int h = 1; h < 4; h++)
+      for (int h = 1; h < 4; h++) {
+        special_block_set_state((short)(px + w + ox), (uint8_t)(py + h), (short)(pz + oz), dim, B_nether_portal, portal_encode_state(0));
         makeBlockChange(px + w + ox, py + h, pz + oz, B_nether_portal, dim);
+      }
 
     sc_systemChat(client_fd, "§aPortal built! Step into it to travel to the Nether.", 56);
     goto cleanup;
@@ -3609,8 +4046,7 @@ int cs_chat (int client_fd) {
     player->z = (short)tz;
     player->grounded_y = (int16_t)ty;
     // Send teleport to player
-    sc_synchronizePlayerPosition(client_fd, (double)tx + 0.5, (double)ty, (double)tz + 0.5,
-      (float)player->yaw * 180.0f / 127.0f, (float)player->pitch * 90.0f / 127.0f);
+    teleportPlayerWithAreaUpdate(client_fd, player, tx, ty, tz);
     // Broadcast teleport to other players
     for (int i = 0; i < MAX_PLAYERS; i++) {
       if (player_data[i].client_fd == -1) continue;
@@ -3638,8 +4074,7 @@ int cs_chat (int client_fd) {
     player->z = sz;
     player->grounded_y = sy;
 
-    sc_synchronizePlayerPosition(client_fd, (double)sx + 0.5, (double)sy, (double)sz + 0.5,
-      (float)player->yaw * 180.0f / 127.0f, (float)player->pitch * 90.0f / 127.0f);
+    teleportPlayerWithAreaUpdate(client_fd, player, sx, sy, sz);
 
     for (int i = 0; i < MAX_PLAYERS; i++) {
       if (player_data[i].client_fd == -1) continue;
@@ -3769,9 +4204,9 @@ int cs_chat (int client_fd) {
     int pz = player->z;
     int found_x = -1, found_z = -1;
     uint8_t found_biome = 0;
-    int player_ax = div_floor(px, CHUNK_SIZE);
-    int player_az = div_floor(pz, CHUNK_SIZE);
-    int radius_anchors = radius / CHUNK_SIZE;
+    int player_ax = div_floor(px, 16);
+    int player_az = div_floor(pz, 16);
+    int radius_anchors = radius / 16;
     if (radius_anchors < 1) radius_anchors = 1;
     // Send search start message
     char search_msg[128];
@@ -3782,8 +4217,8 @@ int cs_chat (int client_fd) {
       if (ring == 0) {
         uint8_t biome = getChunkBiome(player_ax, player_az);
         if (biomeNameMatches(biome, (char *)recv_buffer + name_start, (uint8_t)name_len)) {
-          found_x = player_ax * CHUNK_SIZE + (CHUNK_SIZE / 2);
-          found_z = player_az * CHUNK_SIZE + (CHUNK_SIZE / 2);
+          found_x = player_ax * 16 + 8;
+          found_z = player_az * 16 + 8;
           found_biome = biome;
           break;
         }
@@ -3795,8 +4230,8 @@ int cs_chat (int client_fd) {
           int check_cz = player_az - ring;
           uint8_t biome = getChunkBiome(check_cx, check_cz);
           if (biomeNameMatches(biome, (char *)recv_buffer + name_start, (uint8_t)name_len)) {
-            found_x = check_cx * CHUNK_SIZE + (CHUNK_SIZE / 2);
-            found_z = check_cz * CHUNK_SIZE + (CHUNK_SIZE / 2);
+            found_x = check_cx * 16 + 8;
+            found_z = check_cz * 16 + 8;
             found_biome = biome;
             goto found;
           }
@@ -3807,8 +4242,8 @@ int cs_chat (int client_fd) {
           int check_cz = player_az + ring;
           uint8_t biome = getChunkBiome(check_cx, check_cz);
           if (biomeNameMatches(biome, (char *)recv_buffer + name_start, (uint8_t)name_len)) {
-            found_x = check_cx * CHUNK_SIZE + (CHUNK_SIZE / 2);
-            found_z = check_cz * CHUNK_SIZE + (CHUNK_SIZE / 2);
+            found_x = check_cx * 16 + 8;
+            found_z = check_cz * 16 + 8;
             found_biome = biome;
             goto found;
           }
@@ -3819,8 +4254,8 @@ int cs_chat (int client_fd) {
           int check_cz = player_az + cz;
           uint8_t biome = getChunkBiome(check_cx, check_cz);
           if (biomeNameMatches(biome, (char *)recv_buffer + name_start, (uint8_t)name_len)) {
-            found_x = check_cx * CHUNK_SIZE + (CHUNK_SIZE / 2);
-            found_z = check_cz * CHUNK_SIZE + (CHUNK_SIZE / 2);
+            found_x = check_cx * 16 + 8;
+            found_z = check_cz * 16 + 8;
             found_biome = biome;
             goto found;
           }
@@ -3831,8 +4266,8 @@ int cs_chat (int client_fd) {
           int check_cz = player_az + cz;
           uint8_t biome = getChunkBiome(check_cx, check_cz);
           if (biomeNameMatches(biome, (char *)recv_buffer + name_start, (uint8_t)name_len)) {
-            found_x = check_cx * CHUNK_SIZE + (CHUNK_SIZE / 2);
-            found_z = check_cz * CHUNK_SIZE + (CHUNK_SIZE / 2);
+            found_x = check_cx * 16 + 8;
+            found_z = check_cz * 16 + 8;
             found_biome = biome;
             goto found;
           }
@@ -3849,8 +4284,7 @@ int cs_chat (int client_fd) {
       player->y = found_y;
       player->z = (short)found_z;
       player->grounded_y = found_y;
-      sc_synchronizePlayerPosition(client_fd, (double)found_x + 0.5, (double)found_y, (double)found_z + 0.5,
-        (float)player->yaw * 180.0f / 127.0f, (float)player->pitch * 90.0f / 127.0f);
+      teleportPlayerWithAreaUpdate(client_fd, player, found_x, found_y, found_z);
       // Broadcast teleport
       for (int i = 0; i < MAX_PLAYERS; i++) {
         if (player_data[i].client_fd == -1) continue;
@@ -3906,8 +4340,7 @@ int cs_chat (int client_fd) {
         player->y = (int16_t)sy;
         player->z = (short)sz;
         player->grounded_y = (uint8_t)sy;
-        sc_synchronizePlayerPosition(client_fd, (double)sx + 0.5, (double)sy, (double)sz + 0.5,
-            (float)player->yaw * 180.0f / 127.0f, (float)player->pitch * 90.0f / 127.0f);
+        teleportPlayerWithAreaUpdate(client_fd, player, sx, sy, sz);
         for (int i = 0; i < MAX_PLAYERS; i++) {
             if (player_data[i].client_fd == -1) continue;
             if (player_data[i].client_fd == client_fd) continue;
@@ -4024,7 +4457,7 @@ cleanup:
   return 0;
 }
 
-// C->S Chat Command (0x09) - commands typed with / prefix
+// C->S Chat Command (0x06) - commands typed with / prefix
 int cs_chat_command (int client_fd) {
   readStringN(client_fd, 224);
 

@@ -31,6 +31,7 @@ void sendPlayerEquipment (int client_fd, PlayerData *player);
 void broadcastPlayerMetadata (PlayerData *player);
 void broadcastPlayerEquipment (PlayerData *player);
 void broadcastMobMetadata (int client_fd, int entity_id);
+void broadcastPlayerMovement (PlayerData *player, double x, double y, double z, float yaw_deg, float pitch_deg, uint8_t rotation_only);
 void broadcastMobSound (int entity_id, int sound_id, int category, float volume, float pitch);
 
 uint8_t serverSlotToClientSlot (int window_id, uint8_t slot);
@@ -81,10 +82,11 @@ uint16_t getMiningResult (uint16_t held_item, uint16_t block);
 void handlePlayerAction (PlayerData *player, int action, short x, short y, short z);
 void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t face, uint8_t hand);
 
-void checkFluidUpdate (short x, int16_t y, short z, uint16_t block);
+void checkFluidUpdate (short x, int16_t y, short z, uint16_t block, uint8_t dimension);
 void processFluidQueue (void);
+uint8_t getOrInferNetherPortalAxis(short x, uint8_t y, short z, uint8_t dimension);
 
-void spawnMob (uint8_t type, short x, uint8_t y, short z, uint8_t health, uint8_t dimension, uint8_t profession);
+uint8_t spawnMob (uint8_t type, short x, uint8_t y, short z, uint8_t health, uint8_t dimension, uint8_t profession);
 void spawnXpOrb (double x, double y, double z, uint8_t value, uint8_t dimension);
 void tickXpOrbs (void);
 void spawnItemEntity (double x, double y, double z, uint16_t item, uint8_t count, uint8_t dimension,

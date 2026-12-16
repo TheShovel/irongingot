@@ -57,6 +57,8 @@ typedef struct {
   int enable_commands;
   int fetch_skins_from_mojang;
   int safe_area_radius;  // chunks from spawn (8,8) protected from modification
+  int whitelist_enabled;
+  char whitelist_file[128];
 
   // Debug flags
   int log_unknown_packets;
@@ -87,5 +89,6 @@ void init_config_defaults(void);
 int load_config(const char *filename);
 int save_config(const char *filename);
 void calculate_derived_config(void);
+void load_whitelist(const char *filename);
 
 #endif

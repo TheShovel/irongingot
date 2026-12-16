@@ -18,10 +18,10 @@ These features are fundamental to a complete Minecraft experience and should be 
 
 ### 1. Basic Missing Mobs (Nether/End completeness)
 
-- **Ghast** (High) - Key Nether mob for atmosphere
-- **Blaze** (High) - Required for blaze rods and Nether fortresses
-- **Magma Cube** (High) - Common Nether mob
-- **Shulker** (High) - Required for End content
+- ~~**Ghast** (High) - Key Nether mob for atmosphere~~ - ✅ Spawns in Nether, floats, shoots fireballs (explosion damage)
+- ~~**Blaze** (High) - Required for blaze rods and Nether fortresses~~ - ✅ Spawns in Nether, shoots small fireballs, drops blaze rods
+- ~~**Magma Cube** (High) - Common Nether mob~~ - ✅ Spawns in Nether, melee hop attack, drops magma cream
+- ~~**Shulker** (High) - Required for End content~~ - ✅ Spawns in outer End, shoots shulker bullets, drops shulker shells
 
 ---
 
@@ -44,20 +44,20 @@ These features significantly improve gameplay but are not strictly required.
 
 ### 4. Missing Mobs - Hostile
 
-- **Zombie Villager** (Medium) - Village defense, cure gameplay
-- **Husk** (Low) - Desert variant of zombie
-- **Drowned** (Medium) - Underwater zombie variant
-- **Wither Skeleton** (Medium) - Needed for Wither boss
-- **Bogged** (Low) - Nether skeleton variant
-- **Warden** (Low) - Deep dark mob
-- **Breeze** (Low) - New 1.21 mob
+- ~~**Zombie Villager** (Medium) - Spawns rarely at night / spawn egg; melee + drops (curing not implemented)~~ - ✅
+- ~~**Husk** (Low) - Desert variant of zombie~~ - ✅ Spawn egg + natural desert spawning, melee/drops
+- ~~**Drowned** (Medium) - Underwater zombie variant~~ - ✅ Spawn egg/melee/drops (natural water spawns not implemented yet)
+- ~~**Wither Skeleton** (Medium) - Needed for Wither boss~~ - ✅ Nether spawn, melee, bone/coal/skull drops
+- ~~**Bogged** (Low) - Skeleton variant~~ - ✅ Spawn egg + natural swamp spawning, shoots arrows + drops
+- ~~**Warden** (Low) - Deep dark mob~~ - ✅ Spawn egg, high health/melee + drops (no sonic boom)
+- ~~**Breeze** (Low) - New 1.21 mob~~ - ✅ Spawn egg, flying + wind charge projectiles
 
 ### 5. Missing Mobs - Passive
 
-- **Cow/Pig/Sheep/Chicken** (Medium) - Full passive mob behavior (breeding, drops)
-- **Rabbit** (Low) - Small passive mob
-- **Fox** (Low) - Woodland passive mob
-- **Wolf** (Medium) - Taming mechanic
+- **Cow/Pig/Sheep/Chicken** (Medium) - Drops/AI exist; breeding not implemented
+- ~~**Rabbit** (Low) - Small passive mob~~ - ✅ Spawns naturally + drops rabbit/hide
+- ~~**Fox** (Low) - Woodland passive mob~~ - ✅ Spawns naturally (simplified AI)
+- ~~**Wolf** (Medium) - Taming mechanic~~ - ✅ Spawns naturally/egg (taming not implemented)
 
 ### 6. Missing Structures
 
@@ -84,6 +84,7 @@ These are advanced features or aesthetic improvements.
 - **Comparator/Repeater/Observer** (Low) - Advanced redstone
 - **Jukebox/Note Block** (Low) - Music/sound
 - **Target Block** (Low) - New redstone component
+- ~~**TNT** (Low) - Primed TNT explosion~~ - ✅ Flint & steel ignition, fuse, explosion, chain reactions
 
 ### 8. Utility Blocks
 
@@ -99,8 +100,9 @@ These are advanced features or aesthetic improvements.
 - **Minecart** (Low) - Minecart system
 - **Boat** (Low) - Water transport
 - **Armor Stand** (Low) - Decorative entity
-- **Snowball/Egg** (Low) - Throwable items
-- **Fireball/Shulker Bullet** (Low) - Projectile variety
+- ~~**Snowball/Egg** (Low) - Throwable items~~ - ✅ Thrown as gravity projectiles (snowball damages blazes, egg damages nothing)
+- ~~**Fireball/Shulker Bullet** (Low) - Projectile variety~~ - ✅ Blaze/Ghast fireballs, Shulker bullets, Breeze wind charges
+- ~~**Spawn Eggs** (Low) - Spawn mobs from creative items~~ - ✅ Spawn eggs work for all supported mobs
 - **Trident** (Low) - Complex projectile with mechanics
 - **Fishing Bobber** (Low) - Fishing mechanic
 
@@ -108,19 +110,22 @@ These are advanced features or aesthetic improvements.
 
 - ~~`/gamerule` (Low) - Game rule modification~~ - ✅ 6 rules: doMobSpawning, keepInventory, doImmediateRespawn, naturalRegeneration, doDaylightCycle, doWeatherCycle
 - ~~`/difficulty` (Low) - Difficulty setting~~ - ✅ peaceful|easy|normal|hard
-- `/ban`, `/kick`, `/whitelist` (Low) - Admin tools (requires auth system)
+- ~~`/whitelist` (Low) - Player allow-list~~ - ✅ File-based whitelist (`whitelist_enabled` + `whitelist_file` in server.conf; names in `whitelist.txt`)
+- `/ban`, `/kick` (Low) - Admin tools (requires auth system)
 - ~~`/warp`, `/home`, `/spawn` (Low) - Teleportation commands~~ - ✅ `/spawn` - Teleport to world spawn
+- ~~`/list`, `/seed` (Low) - Server info commands~~ - ✅ Implemented with command tree/help
 
 ### 11. World Generation Enhancements
 
-- **River Biomes** (Low) - River generation
-- **Biome-specific Vegetation** (Low) - More tree/flower variety
-- **Underground Lakes** (Low) - Cave decorations
-- **Deepslate Layer** (Low) - Post-1.18 terrain
+- ~~**Cross-chunk feature consistency**~~ - ✅ Trees, cacti/dead bushes, ice spikes, nether fungi, and mineshafts span chunk borders continuously; biome coordinate lookup fixed; sapling trees share generated tree shapes
+- **River Biomes** (Low) - River generation/water channels not implemented (oceans/rivers remap to land biomes)
+- ~~**Biome-specific Vegetation** (Low) - More tree/flower variety~~ - ✅ Spruce/dark oak/jungle/cherry/swamp trees, flowers/ferns/grass, badlands cacti/dead bushes, cold snow/ice patches
+- ~~**Underground Lakes** (Low) - Cave decorations~~ - ✅ Lightweight aligned ravines + underground water/lava pocket spheres + boulders
+- **Deepslate Layer** (Low) - Post-1.18 terrain (no deepslate block in palette)
 
 ### 12. Combat Features
 
-- **Shield Blocking** (Low) - Blocking mechanic
+- ~~**Shield Blocking** (Low) - Blocking mechanic~~ - ✅ Implemented (`flags & 0x0100`, blocks incoming damage types with shield-block sound)
 
 ### 13. Visual/Aesthetic
 
@@ -140,13 +145,13 @@ These are advanced features or aesthetic improvements.
 ## Implementation Order Summary
 
 **Phase 1 (High Priority):**
-1. Nether/End mobs (Blaze, Ghast, Magma Cube, Shulker)
+1. ~~Nether/End mobs (Blaze, Ghast, Magma Cube, Shulker)~~ - ✅ Done (simplified AI/projectiles/drops)
 
 **Phase 2 (Medium Priority):**
 2. Brewing & Potions
 3. Enchanting + Anvil
-4. Missing hostile mobs (Wither Skeleton, Drowned, Zombie Villager, etc.)
-5. Missing passive mobs (Cow, Pig, Sheep, Chicken, Wolf, etc.)
+4. ~~Missing hostile mobs (Drowned, Zombie Villager, Husk, Bogged, Warden, Breeze; Wither Skeleton)~~ - ✅ Done (simplified)
+5. Passive mob breeding/taming (Cow/Pig/Sheep/Chicken/Wolf; Rabbit/Fox basic ✅)
 6. Missing structures (Buried Treasure, Pillager Outpost, etc.)
 
 **Phase 3 (Low Priority):**
@@ -162,7 +167,7 @@ These are advanced features or aesthetic improvements.
 
 ## Notes
 
-- Irongingot is designed as a minimalist server targeting low-spec hardware (~7MB RAM)
-- Item Entities are implemented with physics, pickup, and 5-minute despawn
+- Irongingot is designed as a minimalist server targeting low-spec hardware (under 10MB RAM with musl static)
+- Item Entities are implemented with physics, water buoyancy, pickup, and 5-minute despawn
 - Complex systems (Redstone, minecarts) require significant networking and continuous updates
 - Consider memory/performance impact when implementing cosmetic features

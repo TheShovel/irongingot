@@ -1,4 +1,7 @@
 #include <stdlib.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <string.h>
 #include <errno.h>
 #include "globals.h"
@@ -621,6 +624,7 @@ static int deserializeMobData(cJSON *arr) {
     READ_MOB_NUMBER(data, "data");
     READ_MOB_NUMBER(profession, "profession");
     READ_MOB_NUMBER(dimension, "dimension");
+    mob->air = 300;
 
     #undef READ_MOB_NUMBER
 
@@ -680,6 +684,9 @@ static int writeWorldJson(void) {
   cJSON_Delete(root);
   free(json);
   fclose(file);
+  #if defined(__GLIBC__)
+  malloc_trim(0);
+  #endif
 
   if (written != len) {
     logSerializerErrno("Failed to write all data to world.json");

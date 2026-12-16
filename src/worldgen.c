@@ -138,7 +138,7 @@ static TLS_STORAGE int cache_cx = 0x7FFFFFFF, cache_cz = 0x7FFFFFFF;
 static TLS_STORAGE uint8_t height_cache[36][36];  // 32x32 + 2 block border on each side
 
 // Thread-local biome cache to avoid redundant expensive cubiomes lookups
-#define BIOME_CACHE_SIZE 1024
+#define BIOME_CACHE_SIZE 512
 #define BIOME_CACHE_MASK (BIOME_CACHE_SIZE - 1)
 typedef struct {
     int x, z;
@@ -146,6 +146,54 @@ typedef struct {
     uint8_t valid;
 } BiomeCacheEntry;
 static TLS_STORAGE BiomeCacheEntry biome_cache[BIOME_CACHE_SIZE];
+
+#define TERRAIN_BLOCK_CACHE_SIZE 512
+#define TERRAIN_BLOCK_CACHE_MASK (TERRAIN_BLOCK_CACHE_SIZE - 1)
+typedef struct {
+  int x;
+  int16_t y;
+  short z;
+  uint16_t block;
+  uint8_t dimension;
+  uint8_t valid;
+} TerrainBlockCacheEntry;
+static TLS_STORAGE TerrainBlockCacheEntry terrain_block_cache[TERRAIN_BLOCK_CACHE_SIZE];
+
+// Shared biome cache shared across the main thread and chunk-generation
+// workers. The per-thread cache above handles hot lookups without locking;
+// this one is only consulted on a per-thread miss so spawn/chunk work does
+// not re-run cubiomes mapApproxHeight on the main thread.
+#define SHARED_BIOME_CACHE_SIZE 4096
+#define SHARED_BIOME_CACHE_MASK (SHARED_BIOME_CACHE_SIZE - 1)
+static BiomeCacheEntry shared_biome_cache[SHARED_BIOME_CACHE_SIZE];
+static pthread_mutex_t shared_biome_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static inline uint32_t shared_biome_hash(int x, int z) {
+    uint32_t h = (uint32_t)x * 374761393u + (uint32_t)z * 668265263u;
+    return (h ^ (h >> 16)) & SHARED_BIOME_CACHE_MASK;
+}
+
+static uint8_t shared_biome_lookup(short x, short z, uint8_t *out) {
+    uint32_t idx = shared_biome_hash(x, z);
+    pthread_mutex_lock(&shared_biome_cache_mutex);
+    BiomeCacheEntry e = shared_biome_cache[idx];
+    pthread_mutex_unlock(&shared_biome_cache_mutex);
+    if (e.valid && e.x == x && e.z == z) {
+        *out = e.biome;
+        return 1;
+    }
+    return 0;
+}
+
+static void shared_biome_store(short x, short z, uint8_t biome) {
+    uint32_t idx = shared_biome_hash(x, z);
+    pthread_mutex_lock(&shared_biome_cache_mutex);
+    shared_biome_cache[idx].x = x;
+    shared_biome_cache[idx].z = z;
+    shared_biome_cache[idx].biome = biome;
+    shared_biome_cache[idx].valid = 1;
+    pthread_mutex_unlock(&shared_biome_cache_mutex);
+}
 
 // Precomputed per-section grids to avoid per-block octave_sample calls.
 // Set by buildChunkSection, consumed by isCaveSimple / getOreAt.
@@ -238,12 +286,40 @@ uint8_t getChunkBiome(short x, short z) {
     if (biome_cache[idx].valid && biome_cache[idx].x == x && biome_cache[idx].z == z) {
         return biome_cache[idx].biome;
     }
-    uint8_t b = getChunkBiomeRaw(x, z);
+    uint8_t b;
+    if (shared_biome_lookup(x, z, &b)) {
+        biome_cache[idx].x = x;
+        biome_cache[idx].z = z;
+        biome_cache[idx].biome = b;
+        biome_cache[idx].valid = 1;
+        return b;
+    }
+    b = getChunkBiomeRaw(x, z);
     biome_cache[idx].x = x;
     biome_cache[idx].z = z;
     biome_cache[idx].biome = b;
     biome_cache[idx].valid = 1;
+    shared_biome_store(x, z, b);
     return b;
+}
+
+// Non-blocking cached biome lookup for gameplay hot paths. Returns 0 when the
+// biome has not been computed yet instead of running expensive generation.
+uint8_t getCachedChunkBiome(short x, short z) {
+    uint32_t h = (uint32_t)x * 374761393u + (uint32_t)z * 668265263u;
+    uint32_t idx = h & BIOME_CACHE_MASK;
+    if (biome_cache[idx].valid && biome_cache[idx].x == x && biome_cache[idx].z == z) {
+        return biome_cache[idx].biome;
+    }
+    uint8_t b;
+    if (shared_biome_lookup(x, z, &b)) {
+        biome_cache[idx].x = x;
+        biome_cache[idx].z = z;
+        biome_cache[idx].biome = b;
+        biome_cache[idx].valid = 1;
+        return b;
+    }
+    return 0;
 }
 
 uint8_t getChunkBiomeRaw (short x, short z) {
@@ -280,7 +356,7 @@ uint8_t getChunkBiomeRaw (short x, short z) {
     case river: return W_plains;  // River → Plains
     case frozen_ocean: return W_snowy_plains;  // Frozen Ocean → Snowy Plains
     case frozen_river: return W_snowy_plains;  // Frozen River → Snowy Plains
-    case ice_spikes: return W_snowy_plains;
+    case ice_spikes: return W_ice_spikes;
     case beach: return W_plains;  // Beach → Plains
     case desertHills: return W_desert;
     case forestHills: return W_forest;
@@ -288,16 +364,27 @@ uint8_t getChunkBiomeRaw (short x, short z) {
     case jungle: return W_jungle;
 
     case modified_jungle: return W_jungle;
+    case bamboo_jungle: return W_bamboo_jungle;
+    case bamboo_jungle_hills: return W_bamboo_jungle;
     case deep_ocean: return W_plains;  // Deep Ocean → Plains
     case birch_forest: return W_birch_forest;
     case tall_birch_forest: return W_birch_forest;
     case dark_forest: return W_dark_forest;
     case snowy_taiga: return W_snowy_taiga;
+    case snowy_taiga_mountains: return W_snowy_taiga;
+    case old_growth_pine_taiga: return W_old_growth_pine_taiga;
+    case old_growth_spruce_taiga: return W_old_growth_pine_taiga;
+    case grove: return W_grove;
+    case snowy_slopes: return W_snowy_slopes;
+    case cherry_grove: return W_cherry_grove;
+    case stony_peaks: return W_stony_peaks;
+    case jagged_peaks: return W_jagged_peaks;
+    case frozen_peaks: return W_frozen_peaks;
     case savanna: return W_savanna;
     case shattered_savanna: return W_savanna;
     case badlands: return W_badlands;
     case eroded_badlands: return W_eroded_badlands;
-    case mangrove_swamp: return W_swamp;  // Mangrove Swamp → Swamp
+    case mangrove_swamp: return W_mangrove_swamp;
     case meadow: return W_meadow;
 
     default:
@@ -333,6 +420,15 @@ const char* getBiomeName(uint8_t biome_id) {
     case W_sunflower_plains: return "Sunflower Plains";
     case W_flower_forest: return "Flower Forest";
     case W_eroded_badlands: return "Eroded Badlands";
+    case W_mangrove_swamp: return "Mangrove Swamp";
+    case W_old_growth_pine_taiga: return "Old Growth Pine Taiga";
+    case W_bamboo_jungle: return "Bamboo Jungle";
+    case W_cherry_grove: return "Cherry Grove";
+    case W_grove: return "Grove";
+    case W_ice_spikes: return "Ice Spikes";
+    case W_stony_peaks: return "Stony Peaks";
+    case W_jagged_peaks: return "Jagged Peaks";
+    case W_frozen_peaks: return "Frozen Peaks";
     default: return "Unknown";
   }
 }
@@ -396,6 +492,11 @@ uint32_t getBiomeKeywordMask(uint8_t biome_id) {
     case W_sunflower_plains:  return (1u << 13) | (1u << 0); // sunflower, plains
     case W_flower_forest:     return (1u << 15) | (1u << 2); // flower, forest
     case W_eroded_badlands:   return (1u << 16) | (1u << 10); // eroded, badlands
+    case W_mangrove_swamp:    return 1u << 4; // swamp
+    case W_cherry_grove:      return (1u << 15) | (1u << 2); // flower, forest
+    case W_old_growth_pine_taiga: return 1u << 3; // taiga
+    case W_bamboo_jungle:     return 1u << 6; // jungle
+    case W_grove:             return (1u << 5) | (1u << 2); // snowy, forest
     default: return 0;
   }
 }
@@ -463,23 +564,34 @@ uint8_t getBiomeAtBlockCoords(int x, int z) {
     case river: return W_plains;
     case frozen_ocean: return W_snowy_plains;
     case frozen_river: return W_snowy_plains;
-    case ice_spikes: return W_snowy_plains;
+    case ice_spikes: return W_ice_spikes;
     case beach: return W_plains;
     case desertHills: return W_desert;
     case forestHills: return W_forest;
     case taigaHills: return W_taiga;
     case jungle: return W_jungle;
     case modified_jungle: return W_jungle;
+    case bamboo_jungle: return W_bamboo_jungle;
+    case bamboo_jungle_hills: return W_bamboo_jungle;
     case deep_ocean: return W_plains;
     case birch_forest: return W_birch_forest;
     case tall_birch_forest: return W_birch_forest;
     case dark_forest: return W_dark_forest;
     case snowy_taiga: return W_snowy_taiga;
+    case snowy_taiga_mountains: return W_snowy_taiga;
+    case old_growth_pine_taiga: return W_old_growth_pine_taiga;
+    case old_growth_spruce_taiga: return W_old_growth_pine_taiga;
+    case grove: return W_grove;
+    case snowy_slopes: return W_snowy_slopes;
+    case cherry_grove: return W_cherry_grove;
+    case stony_peaks: return W_stony_peaks;
+    case jagged_peaks: return W_jagged_peaks;
+    case frozen_peaks: return W_frozen_peaks;
     case savanna: return W_savanna;
     case shattered_savanna: return W_savanna;
     case badlands: return W_badlands;
     case eroded_badlands: return W_eroded_badlands;
-    case mangrove_swamp: return W_swamp;
+    case mangrove_swamp: return W_mangrove_swamp;
     case meadow: return W_meadow;
     default:
       if (isSnowy(biomeID)) return W_snowy_plains;
@@ -552,10 +664,10 @@ static uint8_t getHeightAtRaw (int x, int z) {
   float wz = lz / 32.0f;
 
   // Sample biomes at 4 grid corners (32 blocks apart)
-  uint8_t b00 = getChunkBiome(gx, gz);
-  uint8_t b10 = getChunkBiome(gx + 1, gz);
-  uint8_t b01 = getChunkBiome(gx, gz + 1);
-  uint8_t b11 = getChunkBiome(gx + 1, gz + 1);
+  uint8_t b00 = getChunkBiome((short)(gx * 2), (short)(gz * 2));
+  uint8_t b10 = getChunkBiome((short)(gx * 2 + 2), (short)(gz * 2));
+  uint8_t b01 = getChunkBiome((short)(gx * 2), (short)(gz * 2 + 2));
+  uint8_t b11 = getChunkBiome((short)(gx * 2 + 2), (short)(gz * 2 + 2));
 
   // Get base height and scale for each biome via lookup table.
   static const double biome_base[64] = {
@@ -661,12 +773,87 @@ static uint8_t getHeightAtRaw (int x, int z) {
 
 // Build height cache for a 32x32 superchunk (including 2-block border)
 // This ensures seamless transitions between adjacent 16x16 chunk sections
+// Shared height cache so superchunk height grids computed by chunk workers
+// can be reused by the main thread during spawning/pathfinding without
+// rebuilding 37x37 raw heights.
+#define SHARED_HEIGHT_CACHE_SIZE 512
+#define SHARED_HEIGHT_CACHE_WAYS 4
+#define SHARED_HEIGHT_CACHE_SETS (SHARED_HEIGHT_CACHE_SIZE / SHARED_HEIGHT_CACHE_WAYS)
+typedef struct {
+  int scx, scz;
+  uint8_t valid;
+  uint32_t last_used;
+  uint8_t heights[32][32];
+} SharedHeightEntry;
+static SharedHeightEntry shared_height_cache[SHARED_HEIGHT_CACHE_SIZE];
+static pthread_mutex_t shared_height_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t shared_height_clock = 0;
+
+static inline uint32_t shared_height_set(int x, int z) {
+  uint32_t h = (uint32_t)x * 73856093u ^ (uint32_t)z * 19349663u;
+  return (h ^ (h >> 16)) & (SHARED_HEIGHT_CACHE_SETS - 1);
+}
+
+static uint8_t shared_height_lookup(int scx, int scz) {
+  uint32_t set = shared_height_set(scx, scz);
+  pthread_mutex_lock(&shared_height_cache_mutex);
+  int base = (int)set * SHARED_HEIGHT_CACHE_WAYS;
+  SharedHeightEntry *e = NULL;
+  for (int w = 0; w < SHARED_HEIGHT_CACHE_WAYS; w++) {
+    SharedHeightEntry *cand = &shared_height_cache[base + w];
+    if (cand->valid && cand->scx == scx && cand->scz == scz) { e = cand; break; }
+  }
+  if (e) {
+    e->last_used = ++shared_height_clock;
+    for (int dz = 0; dz < 32; dz++)
+      for (int dx = 0; dx < 32; dx++)
+        height_cache[2 + dx][2 + dz] = e->heights[dx][dz];
+    pthread_mutex_unlock(&shared_height_cache_mutex);
+    return 1;
+  }
+  pthread_mutex_unlock(&shared_height_cache_mutex);
+  return 0;
+}
+
+static void shared_height_store(int scx, int scz) {
+  uint32_t set = shared_height_set(scx, scz);
+  pthread_mutex_lock(&shared_height_cache_mutex);
+  int base = (int)set * SHARED_HEIGHT_CACHE_WAYS;
+  SharedHeightEntry *target = NULL;
+  for (int w = 0; w < SHARED_HEIGHT_CACHE_WAYS; w++) {
+    SharedHeightEntry *cand = &shared_height_cache[base + w];
+    if (cand->valid && cand->scx == scx && cand->scz == scz) { target = cand; break; }
+    if (!cand->valid && target == NULL) target = cand;
+  }
+  if (target == NULL) {
+    uint32_t oldest = UINT32_MAX;
+    for (int w = 0; w < SHARED_HEIGHT_CACHE_WAYS; w++) {
+      SharedHeightEntry *cand = &shared_height_cache[base + w];
+      if (cand->last_used < oldest) { oldest = cand->last_used; target = cand; }
+    }
+  }
+  target->scx = scx;
+  target->scz = scz;
+  for (int dz = 0; dz < 32; dz++)
+    for (int dx = 0; dx < 32; dx++)
+      target->heights[dx][dz] = height_cache[2 + dx][2 + dz];
+  target->last_used = ++shared_height_clock;
+  target->valid = 1;
+  pthread_mutex_unlock(&shared_height_cache_mutex);
+}
+
 static void buildHeightCache (int cx, int cz) {
   // Use 32x32 superchunks to ensure adjacent 16x16 sections share cache
   int scx = cx >> 1;  // Superchunk X
   int scz = cz >> 1;
 
   if (cache_cx == scx && cache_cz == scz) return;  // Already cached
+
+  if (shared_height_lookup(scx, scz)) {
+    cache_cx = scx;
+    cache_cz = scz;
+    return;
+  }
 
   cache_cx = scx;
   cache_cz = scz;
@@ -691,6 +878,7 @@ static void buildHeightCache (int cx, int cz) {
                               raw_heights[dx][dz+1] + raw_heights[dx+1][dz+1]) / 4;
     }
   }
+  shared_height_store(scx, scz);
 }
 
 // Get terrain height at the given coordinates with caching
@@ -733,6 +921,11 @@ static uint16_t getOreSeedAt(int x, int y, int z, uint8_t biome, double ore_dens
   if (y < 16) {
     if (ore_density > 0.75 && (h & 0x1F) == 0) return B_diamond_ore;
     if (ore_density > 0.70 && (h & 0x3F) == 0) return B_gold_ore;
+    if (ore_density > 0.55 && (h & 0x0F) == 0) return B_redstone_ore;
+  }
+
+  if (y >= 5 && y < 32) {
+    if (ore_density > 0.60 && (h & 0x1F) == 0) return B_lapis_ore;
   }
 
   if (y >= 8 && y < 48) {
@@ -848,57 +1041,90 @@ static inline uint8_t isCaveSimple(int x, int y, int z, uint8_t height, uint8_t 
   return cave_density > threshold ? 1 : 0;
 }
 
+#define MINESHAFT_CELL 64
+#define MINESHAFT_MARGIN 18
+
+typedef struct {
+  uint64_t seed;
+  int cx, cz;
+  int base_y;
+  int axis;
+  int half_len;
+  int cross_half;
+  uint8_t valid;
+} MineshaftCell;
+
+static TLS_STORAGE int ms_cached_cell_x = 0x7FFFFFFF;
+static TLS_STORAGE int ms_cached_cell_z = 0x7FFFFFFF;
+static TLS_STORAGE MineshaftCell ms_cached;
+
+static void load_mineshaft_cell(int cell_x, int cell_z, MineshaftCell *ms) {
+  ms->valid = 0;
+  uint64_t key = splitmix64(
+    ((uint64_t)(uint32_t)cell_x * 0x9E3779B97F4A7C15ULL) ^
+    ((uint64_t)(uint32_t)cell_z * 0xBF58476D1CE4E5B9ULL) ^
+    ((uint64_t)(uint32_t)world_seed * 0x94D049BB133111EBULL) ^
+    0x4D53484146543101ULL);
+  if (key & 1ULL) return;
+  int range = MINESHAFT_CELL - MINESHAFT_MARGIN * 2;
+  ms->cx = cell_x * MINESHAFT_CELL + MINESHAFT_MARGIN + (int)((key >> 8) % (uint64_t)range);
+  ms->cz = cell_z * MINESHAFT_CELL + MINESHAFT_MARGIN + (int)((key >> 24) % (uint64_t)range);
+  ms->axis = (int)((key >> 40) & 1ULL);
+  ms->half_len = 5 + (int)((key >> 44) % 5ULL);
+  ms->cross_half = 4 + (int)((key >> 50) % 5ULL);
+  ms->base_y = 16 + (int)((key >> 56) % 3ULL) * 16 + 1 + (int)((key >> 60) % 11ULL);
+  if (ms->base_y > 58) ms->base_y = 58;
+  ms->seed = splitmix64(key ^ 0xA5A5A5A5ULL);
+  ms->valid = 1;
+}
+
 static uint16_t getMineshaftBlockAt(int x, int y, int z) {
   if (y < 16 || y >= 64) return 0xFFFF;
-
-  int cx = div_floor(x, 16) * 16;
-  int cy = div_floor(y, 16) * 16;
-  int cz = div_floor(z, 16) * 16;
-
-  uint64_t chunk_key = splitmix64(((uint64_t)(uint32_t)cx * 73856093 ^ (uint64_t)(uint32_t)cz * 83492791) ^ world_seed);
-  if ((uint32_t)(chunk_key % 5) != 0) return 0xFFFF;
-
-  int target_cy = ((chunk_key >> 16) % 3) * 16 + 16;
-  if (cy != target_cy) return 0xFFFF;
-
-  uint64_t seed = splitmix64((chunk_key >> 32) ^ (uint64_t)(uint32_t)cy);
-
-  int dir = (seed >> 7) & 1;
-  int pos = (seed >> 8) & 0xF;
-  int y_off = ((seed >> 12) & 0xE) + 1;
-  if (y_off > 11) y_off = 11;
-
-  int lx = x - cx;
-  int ly = y - cy;
-  int lz = z - cz;
-
-  int step, dw;
-  if (dir == 0) { step = lx; dw = lz - pos; }
-  else          { step = lz; dw = lx - pos; }
-
-  if (step < 0 || step >= 16) return 0xFFFF;
-  if (dw < -2 || dw > 2) return 0xFFFF;
-
-  int dy = ly - y_off;
-  if (dy < 0 || dy >= 5) return 0xFFFF;
-
-  int support = (step % 5) == 2;
-  uint32_t dec = (uint32_t)(seed >> 16);
-  int has_torch = !support && ((dec >> (step * 2 + 1)) & 1);
-  int has_cobweb = !support && ((dec >> (step * 3 + 16)) & 3) == 0;
-
-  if (support && (dw == -2 || dw == 2)) {
-    return B_oak_fence;
+  int cell_x = div_floor(x, MINESHAFT_CELL);
+  int cell_z = div_floor(z, MINESHAFT_CELL);
+  if (cell_x != ms_cached_cell_x || cell_z != ms_cached_cell_z) {
+    ms_cached_cell_x = cell_x;
+    ms_cached_cell_z = cell_z;
+    load_mineshaft_cell(cell_x, cell_z, &ms_cached);
   }
+  const MineshaftCell *ms = &ms_cached;
+  if (!ms->valid) return 0xFFFF;
+  int dx = x - ms->cx;
+  int dz = z - ms->cz;
+  int along = (ms->axis == 0) ? dx : dz;
+  int across = (ms->axis == 0) ? dz : dx;
+  int in_main = (along >= -ms->half_len && along <= ms->half_len && across >= -2 && across <= 2);
+  int in_cross = (across >= -ms->cross_half && across <= ms->cross_half && along >= -2 && along <= 2);
+  if (!in_main && !in_cross) return 0xFFFF;
+  int dy = y - ms->base_y;
+  if (dy < 0 || dy > 4) return 0xFFFF;
+  int cur_across = across;
+  int step;
+  int seg_half;
+  if (in_main) {
+    step = along + ms->half_len;
+    seg_half = ms->half_len;
+  } else {
+    cur_across = along;
+    step = across + ms->cross_half;
+    seg_half = ms->cross_half;
+  }
+  (void)seg_half;
+  if (cur_across < -2 || cur_across > 2) return 0xFFFF;
+  int support = (step % 5) == 2;
+  uint64_t dec = ms->seed;
+  int has_torch = !support && ((dec >> ((step * 3 + 1) & 63)) & 1ULL);
+  int has_cobweb = !support && (((dec >> ((step * 5 + 11) & 63)) & 3ULL) == 0);
+  if (support && (cur_across == -2 || cur_across == 2)) return B_oak_fence;
   if (dy == 0) return B_oak_planks;
-  if (dy == 1 && dw >= -1 && dw <= 1) {
-    if (dw == 0) {
+  if (dy == 1 && cur_across >= -1 && cur_across <= 1) {
+    if (cur_across == 0) {
       if (has_torch) return B_torch;
       if (has_cobweb) return B_cobweb;
     }
     return B_air;
   }
-  if (dw == -2 || dw == 2) return B_oak_planks;
+  if (cur_across == -2 || cur_across == 2) return B_oak_planks;
   if (support && dy >= 4) return B_oak_planks;
   return B_air;
 }
@@ -1334,7 +1560,7 @@ static uint8_t buildVillageLayoutForCell(int vx, int vz, VillageLayout *layout) 
 
   int cx = vx * VILLAGE_SPACING + 56 + (int)((key >> 8) % 17);
   int cz = vz * VILLAGE_SPACING + 56 + (int)((key >> 16) % 17);
-  uint8_t biome = getChunkBiome(div_floor(cx, 32), div_floor(cz, 32));
+  uint8_t biome = getChunkBiome((short)div_floor(cx, 16), (short)div_floor(cz, 16));
   if (!isVillageHouseBiome(biome)) return 0;
 
   layout->cx = cx;
@@ -1757,12 +1983,11 @@ static uint16_t getVillageBlockAt(int x, int y, int z, uint8_t height) {
         if (has_block_above) {
           return fill_block;
         }
-      } else if (rel_y < (int)vt->size_y) {
-        // Within the building's vertical extent but no template block here.
-        // Clear any natural terrain that would protrude (handles hillsides).
+      } else {
+        // Within or above the building footprint: clear terrain/vegetation
+        // so grass, flowers, and trees cannot generate on top of structures.
         return B_air;
       }
-      // Above the template — let terrain generate normally.
     }
 
     if (villageTemplateExists(style, v.profession[i])) continue;
@@ -1771,6 +1996,18 @@ static uint16_t getVillageBlockAt(int x, int y, int z, uint8_t height) {
     if (block != 0xFFFF) {
       // Rotate the block's direction for special blocks (e.g. doors)
       return rotBlockDir(block, rot);
+    }
+    // Procedural structures: keep the volume above the roof clear too.
+    {
+      int half_x = (v.profession[i] == VILLAGE_PROF_LIBRARIAN || v.profession[i] == VILLAGE_PROF_CLERIC) ? 4 : 3;
+      int half_z = (v.profession[i] == VILLAGE_PROF_LIBRARIAN || v.profession[i] == VILLAGE_PROF_CLERIC) ? 4 : 3;
+      int adx = rdx < 0 ? -rdx : rdx;
+      int adz = rdz < 0 ? -rdz : rdz;
+      if (v.profession[i] == VILLAGE_PROF_FARMER) {
+        if (adx <= 5 && adz <= 5 && rel_y >= 2) return B_air;
+      } else if (adx <= half_x + 1 && adz <= half_z + 1 && rel_y >= 5) {
+        return B_air;
+      }
     }
   }
 
@@ -1857,14 +2094,1001 @@ uint8_t getVillageProfessionAt(int x, int z) {
 }
 
 
-uint16_t getTerrainAtFromCache (int x, int y, int z, int rx, int rz, ChunkAnchor anchor, ChunkFeature feature, uint8_t height) {
+static uint16_t getBadlandsStrataBlock (int x, int y, int z) {
+  static const uint16_t strata[8] = {
+    B_terracotta, B_white_terracotta, B_orange_terracotta, B_yellow_terracotta,
+    B_brown_terracotta, B_red_terracotta, B_light_gray_terracotta, B_terracotta
+  };
+  uint32_t h = (uint32_t)div_floor(x, 8) * 374761393u +
+               (uint32_t)div_floor(z, 8) * 668265263u + world_seed;
+  h ^= h >> 13;
+  int band = (y + (int)(h & 3u)) / 3;
+  if (band < 0) band = 0;
+  return strata[band & 7];
+}
 
+static TLS_STORAGE int boulder_min_x = 0, boulder_max_x = -1, boulder_min_z = 0, boulder_max_z = -1;
+static TLS_STORAGE uint8_t boulder_valid = 0;
+static TLS_STORAGE int boulder_cx = 0, boulder_cz = 0, boulder_radius = 0;
+static TLS_STORAGE uint64_t boulder_key = 0;
+
+static void loadBoulderCell (int cell_x, int cell_z) {
+  boulder_min_x = cell_x * 64;
+  boulder_max_x = boulder_min_x + 63;
+  boulder_min_z = cell_z * 64;
+  boulder_max_z = boulder_min_z + 63;
+  uint64_t key = splitmix64(
+    ((uint64_t)(uint32_t)cell_x * 0xD1B54A32D192ED03ULL) ^
+    ((uint64_t)(uint32_t)cell_z * 0x94D049BB133111EBULL) ^
+    ((uint64_t)(uint32_t)world_seed * 0x9E3779B97F4A7C15ULL) ^
+    0x6B8C3A1D4E5F7091ULL
+  );
+  boulder_key = key;
+  if ((key & 3ULL) != 0) {
+    boulder_valid = 0;
+    return;
+  }
+  boulder_valid = 1;
+  int margin = 12;
+  int range = 64 - margin * 2;
+  boulder_cx = cell_x * 64 + margin + (int)((key >> 8) % (uint64_t)range);
+  boulder_cz = cell_z * 64 + margin + (int)((key >> 24) % (uint64_t)range);
+  boulder_radius = 2 + (int)((key >> 40) % 3ULL);
+}
+
+static uint16_t getSurfaceBoulderBlockAt (int x, int y, int z, uint8_t height) {
+  if (height < 64) return 0xFFFF;
+  if (x < boulder_min_x || x > boulder_max_x || z < boulder_min_z || z > boulder_max_z) {
+    loadBoulderCell(div_floor(x, 64), div_floor(z, 64));
+  }
+  if (!boulder_valid) return 0xFFFF;
+  int dx = x - boulder_cx;
+  int dz = z - boulder_cz;
+  int radius = boulder_radius;
+  if (dx < -radius || dx > radius || dz < -radius || dz > radius) return 0xFFFF;
+  int dy = y - (height + 1);
+  if (dy < -2 || dy > 2) return 0xFFFF;
+  if (dx * dx + dz * dz + dy * dy * 2 > radius * radius) return 0xFFFF;
+  uint32_t bh = (uint32_t)(x * 73856093) ^ (uint32_t)(y * 19349663) ^
+                (uint32_t)(z * 83492791) ^ (uint32_t)boulder_key;
+  if ((bh & 7u) == 0) return B_mossy_cobblestone;
+  if ((bh & 3u) == 0) return B_cobblestone;
+  return B_stone;
+}
+
+static inline int isColdSurfaceBiome (uint8_t biome) {
+  return biome == W_snowy_plains || biome == W_snowy_taiga ||
+         biome == W_snowy_slopes || biome == W_grove ||
+         biome == W_ice_spikes || biome == W_frozen_peaks ||
+         biome == W_jagged_peaks;
+}
+
+static TLS_STORAGE int cold_min_x = 0, cold_max_x = -1, cold_min_z = 0, cold_max_z = -1;
+static TLS_STORAGE uint8_t cold_valid = 0, cold_snow_top = 0;
+static TLS_STORAGE int cold_cx = 0, cold_cz = 0, cold_radius = 0;
+static TLS_STORAGE uint16_t cold_surface_block = B_snow_block;
+
+static void loadColdPatchCell (int cell_x, int cell_z) {
+  cold_min_x = cell_x * 48;
+  cold_max_x = cold_min_x + 47;
+  cold_min_z = cell_z * 48;
+  cold_max_z = cold_min_z + 47;
+  uint64_t key = splitmix64(
+    ((uint64_t)(uint32_t)cell_x * 0x9E3779B97F4A7C15ULL) ^
+    ((uint64_t)(uint32_t)cell_z * 0xBF58476D1CE4E5B9ULL) ^
+    ((uint64_t)(uint32_t)world_seed * 0x94D049BB133111EBULL) ^
+    0xC0FFEE5A7B1D2E3FULL
+  );
+  if ((key & 3ULL) != 0) {
+    cold_valid = 0;
+    return;
+  }
+  cold_valid = 1;
+  int margin = 10;
+  int range = 48 - margin * 2;
+  cold_cx = cell_x * 48 + margin + (int)((key >> 8) % (uint64_t)range);
+  cold_cz = cell_z * 48 + margin + (int)((key >> 24) % (uint64_t)range);
+  cold_radius = 3 + (int)((key >> 40) % 4ULL);
+  cold_snow_top = (uint8_t)((key >> 56) & 1ULL);
+  int kind = (int)((key >> 48) & 3ULL);
+  if (kind == 0) cold_surface_block = B_ice;
+  else if (kind == 1) cold_surface_block = B_packed_ice;
+  else if (kind == 2) cold_surface_block = B_blue_ice;
+  else cold_surface_block = B_snow_block;
+}
+
+static uint16_t getColdPatchBlockAt (int x, int y, int z, uint8_t height) {
+  if (height < 64) return 0xFFFF;
+  if (x < cold_min_x || x > cold_max_x || z < cold_min_z || z > cold_max_z) {
+    loadColdPatchCell(div_floor(x, 48), div_floor(z, 48));
+  }
+  if (!cold_valid) return 0xFFFF;
+  int dx = x - cold_cx;
+  int dz = z - cold_cz;
+  int radius = cold_radius;
+  if (dx < -radius || dx > radius || dz < -radius || dz > radius) return 0xFFFF;
+  uint32_t edge = (uint32_t)(x * 374761393u + z * 668265263u) ^ world_seed;
+  edge ^= edge >> 15;
+  int r2 = radius * radius + (int)(edge & 7u) - 3;
+  if (dx * dx + dz * dz > r2) return 0xFFFF;
+  if (y == height) return cold_surface_block;
+  if (y == height + 1 && cold_snow_top) return B_snow;
+  return 0xFFFF;
+}
+
+static TLS_STORAGE int swamp_hole_min_x = 0, swamp_hole_max_x = -1, swamp_hole_min_z = 0, swamp_hole_max_z = -1;
+static TLS_STORAGE uint8_t swamp_hole_valid = 0;
+static TLS_STORAGE int swamp_hole_cx = 0, swamp_hole_cz = 0, swamp_hole_radius = 0;
+
+static void loadSwampHoleCell (int cell_x, int cell_z) {
+  swamp_hole_min_x = cell_x * 16;
+  swamp_hole_max_x = swamp_hole_min_x + 15;
+  swamp_hole_min_z = cell_z * 16;
+  swamp_hole_max_z = swamp_hole_min_z + 15;
+  uint64_t key = splitmix64(
+    ((uint64_t)(uint32_t)cell_x * 0x9E3779B97F4A7C15ULL) ^
+    ((uint64_t)(uint32_t)cell_z * 0xBF58476D1CE4E5B9ULL) ^
+    ((uint64_t)(uint32_t)world_seed * 0x94D049BB133111EBULL) ^
+    0x5A7B9C0D1E2F3A4BULL
+  );
+  if ((key & 1ULL) != 0) {
+    swamp_hole_valid = 0;
+    return;
+  }
+  swamp_hole_valid = 1;
+  int radius = 2 + (int)((key >> 8) & 1ULL);
+  int margin = radius + 1;
+  int range = 16 - margin * 2;
+  swamp_hole_radius = radius;
+  swamp_hole_cx = cell_x * 16 + margin + (int)((key >> 16) % (uint64_t)range);
+  swamp_hole_cz = cell_z * 16 + margin + (int)((key >> 32) % (uint64_t)range);
+}
+
+static int isSwampWaterHole (int x, int z) {
+  if (x < swamp_hole_min_x || x > swamp_hole_max_x || z < swamp_hole_min_z || z > swamp_hole_max_z) {
+    loadSwampHoleCell(div_floor(x, 16), div_floor(z, 16));
+  }
+  if (!swamp_hole_valid) return 0;
+  int dx = x - swamp_hole_cx;
+  int dz = z - swamp_hole_cz;
+  return dx * dx + dz * dz <= swamp_hole_radius * swamp_hole_radius;
+}
+
+#define RAVINE_CELL 128
+static TLS_STORAGE int ravine_min_x = 0, ravine_max_x = -1, ravine_min_z = 0, ravine_max_z = -1;
+static TLS_STORAGE uint8_t ravine_valid = 0;
+static TLS_STORAGE uint8_t ravine_dir = 0;
+static TLS_STORAGE int ravine_start_x = 0, ravine_start_z = 0;
+static TLS_STORAGE int ravine_length = 0, ravine_radius = 0, ravine_depth = 0;
+
+static void loadRavineCell (int cell_x, int cell_z) {
+  ravine_min_x = cell_x * RAVINE_CELL;
+  ravine_max_x = ravine_min_x + RAVINE_CELL - 1;
+  ravine_min_z = cell_z * RAVINE_CELL;
+  ravine_max_z = ravine_min_z + RAVINE_CELL - 1;
+  uint64_t key = splitmix64(
+    ((uint64_t)(uint32_t)cell_x * 0x9E3779B97F4A7C15ULL) ^
+    ((uint64_t)(uint32_t)cell_z * 0xBF58476D1CE4E5B9ULL) ^
+    ((uint64_t)(uint32_t)world_seed * 0xD1B54A32D192ED03ULL) ^
+    0x7A1B2C3D4E5F6071ULL
+  );
+  if ((uint32_t)(key % 6u) != 0) {
+    ravine_valid = 0;
+    return;
+  }
+  ravine_valid = 1;
+  ravine_dir = (uint8_t)((key >> 8) & 1ULL);
+  ravine_length = 18 + (int)((key >> 16) % 15ULL);
+  ravine_radius = 1 + (int)((key >> 24) & 1ULL);
+  ravine_depth = 10 + (int)((key >> 32) % 11ULL);
+  int margin = 24;
+  int span = RAVINE_CELL - margin * 2;
+  int along_range = span - ravine_length;
+  if (along_range < 1) along_range = 1;
+  if (ravine_dir == 0) {
+    ravine_start_x = cell_x * RAVINE_CELL + margin + (int)((key >> 40) % (uint64_t)along_range);
+    ravine_start_z = cell_z * RAVINE_CELL + margin + (int)((key >> 52) % (uint64_t)span);
+  } else {
+    ravine_start_x = cell_x * RAVINE_CELL + margin + (int)((key >> 40) % (uint64_t)span);
+    ravine_start_z = cell_z * RAVINE_CELL + margin + (int)((key >> 52) % (uint64_t)along_range);
+  }
+}
+
+static inline int isInRavine (int x, int y, int z, uint8_t height) {
+  if (x < ravine_min_x || x > ravine_max_x || z < ravine_min_z || z > ravine_max_z) {
+    loadRavineCell(div_floor(x, RAVINE_CELL), div_floor(z, RAVINE_CELL));
+  }
+  if (!ravine_valid) return 0;
+  int along, across;
+  if (ravine_dir == 0) {
+    along = x - ravine_start_x;
+    across = z - ravine_start_z;
+  } else {
+    along = z - ravine_start_z;
+    across = x - ravine_start_x;
+  }
+  if (across < 0) across = -across;
+  if (along < 0 || along >= ravine_length) return 0;
+  int end_dist = along < (ravine_length - 1 - along) ? along : (ravine_length - 1 - along);
+  int radius = ravine_radius;
+  if (end_dist == 0) radius = 0;
+  else if (end_dist == 1 && radius > 1) radius = 1;
+  if (across > radius) return 0;
+  int depth = ravine_depth;
+  if (end_dist < 4) depth -= (4 - end_dist) * 2;
+  if (depth < 5) depth = 5;
+  int bottom = height - depth;
+  if (bottom < 8) bottom = 8;
+  int top = height - 4;
+  return y >= bottom && y <= top;
+}
+
+#define POCKET_CELL 96
+static TLS_STORAGE int pocket_min_x = 0, pocket_max_x = -1, pocket_min_z = 0, pocket_max_z = -1;
+static TLS_STORAGE uint8_t pocket_valid = 0;
+static TLS_STORAGE int pocket_cx = 0, pocket_cy = 0, pocket_cz = 0, pocket_radius = 0;
+static TLS_STORAGE uint16_t pocket_block = B_water;
+
+static void loadPocketCell (int cell_x, int cell_z) {
+  pocket_min_x = cell_x * POCKET_CELL;
+  pocket_max_x = pocket_min_x + POCKET_CELL - 1;
+  pocket_min_z = cell_z * POCKET_CELL;
+  pocket_max_z = pocket_min_z + POCKET_CELL - 1;
+  uint64_t key = splitmix64(
+    ((uint64_t)(uint32_t)cell_x * 0xD1B54A32D192ED03ULL) ^
+    ((uint64_t)(uint32_t)cell_z * 0x94D049BB133111EBULL) ^
+    ((uint64_t)(uint32_t)world_seed * 0x9E3779B97F4A7C15ULL) ^
+    0x4F3A2B1C0D9E8F7AULL
+  );
+  if ((key & 3ULL) != 0) {
+    pocket_valid = 0;
+    return;
+  }
+  pocket_valid = 1;
+  int margin = 12;
+  int range = POCKET_CELL - margin * 2;
+  pocket_cx = cell_x * POCKET_CELL + margin + (int)((key >> 8) % (uint64_t)range);
+  pocket_cz = cell_z * POCKET_CELL + margin + (int)((key >> 24) % (uint64_t)range);
+  pocket_cy = 14 + (int)((key >> 40) % 32ULL);
+  pocket_radius = 2 + (int)((key >> 48) & 3ULL);
+  pocket_block = (pocket_cy <= 22 && ((key >> 56) & 1ULL)) ? B_lava : B_water;
+}
+
+static inline uint16_t getUndergroundPocketBlockAt (int x, int y, int z) {
+  if (x < pocket_min_x || x > pocket_max_x || z < pocket_min_z || z > pocket_max_z) {
+    loadPocketCell(div_floor(x, POCKET_CELL), div_floor(z, POCKET_CELL));
+  }
+  if (!pocket_valid) return 0xFFFF;
+  int dx = x - pocket_cx;
+  int dy = y - pocket_cy;
+  int dz = z - pocket_cz;
+  if (dx * dx + dy * dy + dz * dz > pocket_radius * pocket_radius) return 0xFFFF;
+  return pocket_block;
+}
+
+#define TREE_CELL 4
+#define TREE_CELL_CACHE_SIZE 256
+#define TREE_CELL_CACHE_MASK (TREE_CELL_CACHE_SIZE - 1)
+
+enum {
+  TF_NONE = 0,
+  TF_OAK,
+  TF_BIRCH,
+  TF_SPRUCE,
+  TF_MEGA_SPRUCE,
+  TF_DARK_OAK,
+  TF_JUNGLE,
+  TF_JUNGLE_BIG,
+  TF_ACACIA,
+  TF_CHERRY,
+  TF_MANGROVE,
+  TF_DEAD_BUSH,
+  TF_CACTUS,
+  TF_ICE_SPIKE,
+  TF_CRIMSON_FUNGUS,
+  TF_WARPED_FUNGUS,
+  TF_PALE_OAK,
+};
+
+typedef struct {
+  int cell_x, cell_z;
+  int root_x, root_z;
+  int base_y;
+  uint32_t hash;
+  uint8_t loaded;
+  uint8_t valid;
+  uint8_t kind;
+  uint8_t variant;
+  uint8_t trunk_h;
+} FeatureCellEntry;
+
+static TLS_STORAGE FeatureCellEntry tree_cell_cache[TREE_CELL_CACHE_SIZE];
+static TLS_STORAGE FeatureCellEntry nether_fungus_cache[TREE_CELL_CACHE_SIZE];
+static TLS_STORAGE FeatureCellEntry tree_grid[6][6];
+static TLS_STORAGE int tree_grid_cx = 0x7FFFFFFF;
+static TLS_STORAGE int tree_grid_cz = 0x7FFFFFFF;
+static TLS_STORAGE int tree_grid_active = 0;
+
+static inline uint32_t feature_coord_hash(int x, int z, uint32_t salt) {
+  uint32_t h = (uint32_t)x * 374761393u + (uint32_t)z * 668265263u + (uint32_t)world_seed * 1442695041u + salt;
+  h = (h ^ (h >> 13)) * 1274126177u;
+  return h ^ (h >> 16);
+}
+
+static inline uint32_t feature_coord_hash3(int x, int y, int z, uint32_t salt) {
+  uint32_t h = (uint32_t)x * 374761393u + (uint32_t)y * 2246822519u +
+               (uint32_t)z * 668265263u + (uint32_t)world_seed * 1442695041u + salt;
+  h ^= h >> 15;
+  h *= 2246822519u;
+  h ^= h >> 13;
+  return h;
+}
+
+static uint8_t tree_biome_species(uint8_t biome, uint32_t rnd, uint8_t *kind_out) {
+  uint8_t chance = 0;
+  uint8_t kind = TF_NONE;
+  switch (biome) {
+    case W_plains:
+    case W_sunflower_plains:
+      chance = 16; kind = TF_OAK; break;
+    case W_forest:
+      chance = 140; kind = (rnd & 1) ? TF_BIRCH : TF_OAK; break;
+    case W_flower_forest:
+      chance = 120; kind = ((rnd & 3) == 0) ? TF_BIRCH : TF_OAK; break;
+    case W_birch_forest:
+      chance = 150; kind = TF_BIRCH; break;
+    case W_taiga:
+      chance = 130; kind = TF_SPRUCE; break;
+    case W_old_growth_pine_taiga:
+      chance = 112; kind = ((rnd & 3) == 0) ? TF_MEGA_SPRUCE : TF_SPRUCE; break;
+    case W_snowy_taiga:
+    case W_grove:
+      chance = 112; kind = TF_SPRUCE; break;
+    case W_snowy_slopes:
+      chance = 42; kind = TF_SPRUCE; break;
+    case W_windswept_forest:
+      chance = 80; kind = TF_SPRUCE; break;
+    case W_windswept_hills:
+      chance = 10; kind = TF_SPRUCE; break;
+    case W_dark_forest:
+      chance = 112; kind = ((rnd & 7) == 0) ? TF_OAK : TF_DARK_OAK; break;
+    case W_jungle:
+      chance = 136; kind = ((rnd % 3) == 0) ? TF_JUNGLE_BIG : TF_JUNGLE; break;
+    case W_bamboo_jungle:
+      chance = 64; kind = ((rnd & 3) == 0) ? TF_JUNGLE_BIG : TF_JUNGLE; break;
+    case W_savanna:
+    case W_windswept_savanna:
+      chance = 30; kind = TF_ACACIA; break;
+    case W_cherry_grove:
+      chance = 64; kind = TF_CHERRY; break;
+    case W_swamp:
+      chance = 54; kind = TF_OAK; break;
+    case W_mangrove_swamp:
+      chance = 70; kind = TF_MANGROVE; break;
+    case W_meadow:
+      chance = 8; kind = (rnd & 1) ? TF_BIRCH : TF_OAK; break;
+    case W_desert:
+      chance = 24; kind = ((rnd % 3) == 0) ? TF_DEAD_BUSH : TF_CACTUS; break;
+    case W_badlands:
+    case W_eroded_badlands:
+      chance = 32; kind = ((rnd & 1) == 0) ? TF_DEAD_BUSH : TF_CACTUS; break;
+    case W_ice_spikes:
+      chance = 110; kind = TF_ICE_SPIKE; break;
+    default:
+      chance = 0; kind = TF_NONE; break;
+  }
+  *kind_out = kind;
+  return chance;
+}
+
+static void load_tree_cell(FeatureCellEntry *e, int cell_x, int cell_z) {
+  e->valid = 0;
+  uint64_t hh = splitmix64(
+    ((uint64_t)(uint32_t)cell_x * 0x9E3779B97F4A7C15ULL) ^
+    ((uint64_t)(uint32_t)cell_z * 0xBF58476D1CE4E5B9ULL) ^
+    ((uint64_t)(uint32_t)world_seed * 0x94D049BB133111EBULL) ^
+    0x51A7F3C9D2B4E681ULL);
+  int ox = (int)(hh & 3ULL);
+  int oz = (int)((hh >> 2) & 3ULL);
+  uint32_t rnd = (uint32_t)(hh >> 32);
+  e->root_x = cell_x * TREE_CELL + ox;
+  e->root_z = cell_z * TREE_CELL + oz;
+  e->hash = rnd;
+  uint8_t biome = getChunkBiome((short)div_floor(e->root_x, 16), (short)div_floor(e->root_z, 16));
+  uint8_t kind = TF_NONE;
+  uint8_t chance = tree_biome_species(biome, rnd, &kind);
+  if (chance == 0 || kind == TF_NONE) return;
+  if (((rnd >> 8) & 0xFF) >= chance) return;
+  int multi = (kind == TF_DARK_OAK || kind == TF_JUNGLE_BIG || kind == TF_MEGA_SPRUCE);
+  int h00 = getHeightAt(e->root_x, e->root_z);
+  int h10 = h00, h01 = h00, h11 = h00;
+  if (multi) {
+    h10 = getHeightAt(e->root_x + 1, e->root_z);
+    h01 = getHeightAt(e->root_x, e->root_z + 1);
+    h11 = getHeightAt(e->root_x + 1, e->root_z + 1);
+  }
+  int min_h = h00;
+  if (h10 < min_h) min_h = h10;
+  if (h01 < min_h) min_h = h01;
+  if (h11 < min_h) min_h = h11;
+  int max_h = h00;
+  if (h10 > max_h) max_h = h10;
+  if (h01 > max_h) max_h = h01;
+  if (h11 > max_h) max_h = h11;
+  if (min_h < 63) return;
+  if ((biome == W_swamp || biome == W_mangrove_swamp) && max_h == 64 && isSwampWaterHole(e->root_x, e->root_z)) return;
+  if (getSurfaceBoulderBlockAt(e->root_x, max_h + 1, e->root_z, (uint8_t)max_h) != 0xFFFF) return;
+  if (isColdSurfaceBiome(biome) && getColdPatchBlockAt(e->root_x, max_h, e->root_z, (uint8_t)max_h) != 0xFFFF) return;
+  int max_allowed = 140;
+  if (kind == TF_CACTUS || kind == TF_DEAD_BUSH || kind == TF_ICE_SPIKE) max_allowed = 200;
+  if (max_h > max_allowed) return;
+  if (multi && (max_h - min_h) > 2) return;
+  e->base_y = max_h + 1;
+  e->kind = kind;
+  e->variant = (uint8_t)((rnd >> 16) & 0xFF);
+  e->valid = 1;
+  uint8_t v = e->variant;
+  switch (kind) {
+    case TF_OAK: e->trunk_h = 4 + (v % 3); break;
+    case TF_BIRCH: e->trunk_h = 5 + (v % 3); break;
+    case TF_SPRUCE: e->trunk_h = 6 + (v % 5); break;
+    case TF_MEGA_SPRUCE: e->trunk_h = 9 + (v % 5); break;
+    case TF_DARK_OAK: e->trunk_h = 6 + (v % 3); break;
+    case TF_JUNGLE: e->trunk_h = 7 + (v % 4); break;
+    case TF_JUNGLE_BIG: e->trunk_h = 10 + (v % 5); break;
+    case TF_CHERRY: e->trunk_h = 4 + (v % 3); break;
+    case TF_MANGROVE: e->trunk_h = 5 + (v % 4); break;
+    case TF_CACTUS: e->trunk_h = 1 + (v % 3); break;
+    case TF_ICE_SPIKE: e->trunk_h = 8 + (v % 6); break;
+    case TF_DEAD_BUSH: e->trunk_h = 1; break;
+    default: e->trunk_h = 4; break;
+  }
+}
+
+#define TREE_CACHE_WAYS 4
+#define TREE_CACHE_SETS (TREE_CELL_CACHE_SIZE / TREE_CACHE_WAYS)
+static TLS_STORAGE uint8_t tree_cache_rr = 0;
+
+static FeatureCellEntry *get_tree_cell(int cell_x, int cell_z) {
+  uint32_t h = (uint32_t)cell_x * 73856093u ^ (uint32_t)cell_z * 19349663u;
+  uint32_t set = (h ^ (h >> 16)) & (TREE_CACHE_SETS - 1);
+  int base = (int)set * TREE_CACHE_WAYS;
+  FeatureCellEntry *e = NULL;
+  for (int w = 0; w < TREE_CACHE_WAYS; w++) {
+    FeatureCellEntry *cand = &tree_cell_cache[base + w];
+    if (cand->loaded && cand->cell_x == cell_x && cand->cell_z == cell_z) return cand;
+    if (!cand->loaded && e == NULL) e = cand;
+  }
+  if (e == NULL) e = &tree_cell_cache[base + (tree_cache_rr++ & (TREE_CACHE_WAYS - 1))];
+  e->cell_x = cell_x;
+  e->cell_z = cell_z;
+  e->loaded = 1;
+  load_tree_cell(e, cell_x, cell_z);
+  return e;
+}
+
+static inline int feature_abs(int v) { return v < 0 ? -v : v; }
+
+static inline int box_trimmed(int dx, int dz, int mn, int mx) {
+  if (dx < mn || dx > mx || dz < mn || dz > mx) return 0;
+  if ((dx == mn || dx == mx) && (dz == mn || dz == mx)) return 0;
+  return 1;
+}
+
+static inline int foot_dist(int d) {
+  if (d < 0) return -d;
+  if (d > 1) return d - 1;
+  return 0;
+}
+
+static uint16_t tree_cell_block_at(const FeatureCellEntry *e, int x, int y, int z, uint8_t *is_log) {
+  int dx = x - e->root_x;
+  int dz = z - e->root_z;
+  int dy = y - e->base_y;
+  *is_log = 0;
+  if (dx < -4 || dx > 4 || dz < -4 || dz > 4 || dy < 0) return 0xFFFF;
+  int adx = feature_abs(dx);
+  int adz = feature_abs(dz);
+  int T = (int)e->trunk_h - 1;
+  switch (e->kind) {
+    case TF_OAK:
+    case TF_BIRCH:
+    case TF_PALE_OAK: {
+      uint16_t log = (e->kind == TF_OAK) ? B_oak_log : (e->kind == TF_BIRCH ? B_birch_log : B_pale_oak_log);
+      uint16_t leaves = (e->kind == TF_OAK) ? B_oak_leaves : (e->kind == TF_BIRCH ? B_birch_leaves : B_pale_oak_leaves);
+      if (dx == 0 && dz == 0 && dy <= T) { *is_log = 1; return log; }
+      if ((dy == T - 2 || dy == T - 1) && box_trimmed(dx, dz, -2, 2)) return leaves;
+      if (dy == T && adx <= 1 && adz <= 1) return leaves;
+      if (dy == T + 1 && adx + adz <= 1) return leaves;
+      return 0xFFFF;
+    }
+    case TF_MANGROVE: {
+      if (dx == 0 && dz == 0 && dy <= T) { *is_log = 1; return B_mangrove_log; }
+      if (dy == T - 2 && box_trimmed(dx, dz, -2, 2)) return B_mangrove_leaves;
+      if ((dy == T - 1 || dy == T) && adx <= 3 && adz <= 3 && adx + adz <= 4) return B_mangrove_leaves;
+      if (dy == T + 1 && box_trimmed(dx, dz, -2, 2)) return B_mangrove_leaves;
+      if (dy == T + 2 && adx + adz <= 1) return B_mangrove_leaves;
+      return 0xFFFF;
+    }
+    case TF_SPRUCE: {
+      if (dx == 0 && dz == 0 && dy <= T) { *is_log = 1; return B_spruce_log; }
+      if (dy >= 2 && dy <= T + 1) {
+        int r = ((T + 1) - dy) / 2 + 1;
+        if (r > 3) r = 3;
+        if (adx + adz <= r) return B_spruce_leaves;
+      }
+      return 0xFFFF;
+    }
+    case TF_MEGA_SPRUCE: {
+      if (dx >= 0 && dx <= 1 && dz >= 0 && dz <= 1 && dy <= T) { *is_log = 1; return B_spruce_log; }
+      if (dy >= 2 && dy <= T + 1) {
+        int r = ((T + 1) - dy) / 2 + 1;
+        if (r > 3) r = 3;
+        if (foot_dist(dx) + foot_dist(dz) <= r) return B_spruce_leaves;
+      }
+      return 0xFFFF;
+    }
+    case TF_DARK_OAK: {
+      if (dx >= 0 && dx <= 1 && dz >= 0 && dz <= 1 && dy <= T) { *is_log = 1; return B_dark_oak_log; }
+      if (dy == T - 2 && box_trimmed(dx, dz, -1, 2)) return B_dark_oak_leaves;
+      if ((dy == T - 1 || dy == T) && box_trimmed(dx, dz, -2, 3)) return B_dark_oak_leaves;
+      if (dy == T + 1 && box_trimmed(dx, dz, -1, 2)) return B_dark_oak_leaves;
+      if (dy == T + 2 && dx >= 0 && dx <= 1 && dz >= 0 && dz <= 1) return B_dark_oak_leaves;
+      return 0xFFFF;
+    }
+    case TF_JUNGLE: {
+      if (dx == 0 && dz == 0 && dy <= T) { *is_log = 1; return B_jungle_log; }
+      if (dy == T - 3 && box_trimmed(dx, dz, -2, 2)) return B_jungle_leaves;
+      if ((dy == T - 2 || dy == T - 1) && adx <= 3 && adz <= 3 && adx + adz <= 5) return B_jungle_leaves;
+      if (dy == T && box_trimmed(dx, dz, -2, 2)) return B_jungle_leaves;
+      if (dy == T + 1 && adx + adz <= 1) return B_jungle_leaves;
+      if (dy == T + 2 && adx + adz <= 1) return B_jungle_leaves;
+      return 0xFFFF;
+    }
+    case TF_JUNGLE_BIG: {
+      if (dx >= 0 && dx <= 1 && dz >= 0 && dz <= 1 && dy <= T) { *is_log = 1; return B_jungle_log; }
+      if (dy == T - 4 && box_trimmed(dx, dz, -1, 2)) return B_jungle_leaves;
+      if (dy == T - 3 && box_trimmed(dx, dz, -2, 3)) return B_jungle_leaves;
+      if ((dy == T - 2 || dy == T - 1) && dx >= -3 && dx <= 4 && dz >= -3 && dz <= 4 && foot_dist(dx) + foot_dist(dz) <= 4) return B_jungle_leaves;
+      if (dy == T && box_trimmed(dx, dz, -2, 3)) return B_jungle_leaves;
+      if (dy == T + 1 && box_trimmed(dx, dz, -1, 2)) return B_jungle_leaves;
+      if (dy == T + 2 && dx >= 0 && dx <= 1 && dz >= 0 && dz <= 1) return B_jungle_leaves;
+      return 0xFFFF;
+    }
+    case TF_ACACIA: {
+      int axis = e->variant & 1;
+      int sign = (e->variant & 2) ? -1 : 1;
+      int ex = (axis == 0) ? sign * 2 : 0;
+      int ez = (axis == 1) ? sign * 2 : 0;
+      if (dx == 0 && dz == 0 && dy <= 2) { *is_log = 1; return B_acacia_log; }
+      if (axis == 0 && dz == 0 && ((dx == sign && dy == 3) || (dx == sign * 2 && dy == 4))) {
+        *is_log = 1; return B_acacia_log;
+      }
+      if (axis == 1 && dx == 0 && ((dz == sign && dy == 3) || (dz == sign * 2 && dy == 4))) {
+        *is_log = 1; return B_acacia_log;
+      }
+      int rx = dx - ex;
+      int rz = dz - ez;
+      int arx = feature_abs(rx);
+      int arz = feature_abs(rz);
+      if (dy == 3 && arx + arz <= 1) return B_acacia_leaves;
+      if ((dy == 4 || dy == 5) && box_trimmed(rx, rz, -2, 2)) return B_acacia_leaves;
+      if (dy == 6 && arx + arz <= 1) return B_acacia_leaves;
+      return 0xFFFF;
+    }
+    case TF_CHERRY: {
+      if (dx == 0 && dz == 0 && dy <= T) { *is_log = 1; return B_cherry_log; }
+      if (dy == T - 2 && box_trimmed(dx, dz, -2, 2)) return B_cherry_leaves;
+      if ((dy == T - 1 || dy == T) && adx <= 3 && adz <= 3 && adx + adz <= 5) return B_cherry_leaves;
+      if (dy == T + 1 && box_trimmed(dx, dz, -2, 2)) return B_cherry_leaves;
+      if (dy == T + 2 && adx + adz <= 1) return B_cherry_leaves;
+      return 0xFFFF;
+    }
+    case TF_DEAD_BUSH: {
+      if (dx == 0 && dz == 0 && dy == 0) return B_dead_bush;
+      return 0xFFFF;
+    }
+    case TF_CACTUS: {
+      if (dx == 0 && dz == 0 && dy < (int)e->trunk_h) return B_cactus;
+      return 0xFFFF;
+    }
+    case TF_ICE_SPIKE: {
+      int h = (int)e->trunk_h;
+      if (dy >= h) return 0xFFFF;
+      int8_t r = 1 + (h - 1 - dy) / 4;
+      if (r > 3) r = 3;
+      if (adx + adz <= r) return (dy < h / 2) ? B_packed_ice : B_ice;
+      return 0xFFFF;
+    }
+    case TF_CRIMSON_FUNGUS:
+    case TF_WARPED_FUNGUS: {
+      uint16_t stem = (e->kind == TF_CRIMSON_FUNGUS) ? B_crimson_stem : B_warped_stem;
+      uint16_t wart = (e->kind == TF_CRIMSON_FUNGUS) ? B_nether_wart_block : B_warped_wart_block;
+      if (dx == 0 && dz == 0 && dy <= T) { *is_log = 1; return stem; }
+      int cap = 0;
+      if (dy == T - 2 && box_trimmed(dx, dz, -2, 2)) cap = 1;
+      else if ((dy == T - 1 || dy == T) && adx <= 3 && adz <= 3 && adx + adz <= 5) cap = 1;
+      else if (dy == T + 1 && box_trimmed(dx, dz, -2, 2)) cap = 1;
+      else if (dy == T + 2 && adx + adz <= 1) cap = 1;
+      if (cap) {
+        uint32_t ch = feature_coord_hash3(x, y, z, 0x5A17u);
+        return ((ch & 31u) == 0) ? B_shroomlight : wart;
+      }
+      return 0xFFFF;
+    }
+    default: return 0xFFFF;
+  }
+}
+
+static int sapling_can_replace(uint16_t target) {
+  if (target == B_air || isReplaceableBlock(target) || isLeafBlock(target) || isSaplingBlock(target)) return 1;
+  if (!isPassableBlock(target)) return 0;
+  if (target >= B_water && target < B_water + 8) return 0;
+  if (target >= B_lava && target < B_lava + 4) return 0;
+  if (target == B_ladder || target == B_campfire || target == B_seagrass ||
+      target == B_torch || target == B_wall_torch) return 0;
+  return 1;
+}
+
+void placeSaplingTreeBlocks(short x, uint8_t y, short z, uint16_t sapling_block) {
+  FeatureCellEntry e;
+  memset(&e, 0, sizeof(e));
+  uint8_t kind = TF_OAK;
+  switch (sapling_block) {
+    case B_spruce_sapling: kind = TF_SPRUCE; break;
+    case B_birch_sapling: kind = TF_BIRCH; break;
+    case B_jungle_sapling: kind = TF_JUNGLE; break;
+    case B_acacia_sapling: kind = TF_ACACIA; break;
+    case B_cherry_sapling: kind = TF_CHERRY; break;
+    case B_dark_oak_sapling: kind = TF_DARK_OAK; break;
+    case B_pale_oak_sapling: kind = TF_PALE_OAK; break;
+    case B_mangrove_propagule: kind = TF_MANGROVE; break;
+    default: kind = TF_OAK; break;
+  }
+  static TLS_STORAGE uint32_t sapling_rng = 0x12345678u;
+  sapling_rng = (sapling_rng ^ ((uint32_t)(uint16_t)x * 0x9E3779B9u) ^
+                 ((uint32_t)(uint16_t)z * 0x85EBCA6Bu) ^
+                 ((uint32_t)y << 8) ^ (uint32_t)world_seed) * 1664525u + 1013904223u;
+  uint8_t v = (uint8_t)(sapling_rng >> 16);
+  e.root_x = x;
+  e.root_z = z;
+  e.base_y = y;
+  e.kind = kind;
+  e.variant = v;
+  e.valid = 1;
+  switch (kind) {
+    case TF_OAK: case TF_PALE_OAK: e.trunk_h = 4 + (v % 3); break;
+    case TF_BIRCH: e.trunk_h = 5 + (v % 3); break;
+    case TF_SPRUCE: e.trunk_h = 6 + (v % 5); break;
+    case TF_DARK_OAK: e.trunk_h = 6 + (v % 3); break;
+    case TF_JUNGLE: e.trunk_h = 7 + (v % 4); break;
+    case TF_CHERRY: e.trunk_h = 4 + (v % 3); break;
+    case TF_MANGROVE: e.trunk_h = 5 + (v % 4); break;
+    default: e.trunk_h = 4; break;
+  }
+  int foot = (kind == TF_DARK_OAK) ? 2 : 1;
+  for (int fx = 0; fx < foot; fx++) {
+    for (int fz = 0; fz < foot; fz++) {
+      for (int i = 0; i < (int)e.trunk_h; i++) {
+        if (!sapling_can_replace(getBlockAt(x + fx, (int)y + i, z + fz))) return;
+      }
+    }
+  }
+  for (int dy = 0; dy <= 18; dy++) {
+    for (int dz = -4; dz <= 4; dz++) {
+      for (int dx = -4; dx <= 4; dx++) {
+        uint8_t is_log = 0;
+        uint16_t b = tree_cell_block_at(&e, (int)x + dx, (int)y + dy, (int)z + dz, &is_log);
+        if (b == 0xFFFF) continue;
+        short nx = (short)((int)x + dx);
+        int ny = (int)y + dy;
+        short nz = (short)((int)z + dz);
+        if (ny < 0 || ny > 319) continue;
+        if (sapling_can_replace(getBlockAt(nx, (int16_t)ny, nz))) {
+          makeBlockChange(nx, (int16_t)ny, nz, b, DIMENSION_OVERWORLD);
+        }
+      }
+    }
+  }
+}
+
+static void ensure_tree_grid_for_chunk(int chunk_cx, int chunk_cz) {
+  if (tree_grid_cx == chunk_cx && tree_grid_cz == chunk_cz) return;
+  int base_cell_x = chunk_cx * (16 / TREE_CELL);
+  int base_cell_z = chunk_cz * (16 / TREE_CELL);
+  for (int gz = 0; gz < 6; gz++) {
+    for (int gx = 0; gx < 6; gx++) {
+      FeatureCellEntry *src = get_tree_cell(base_cell_x - 1 + gx, base_cell_z - 1 + gz);
+      tree_grid[gz][gx] = *src;
+    }
+  }
+  tree_grid_cx = chunk_cx;
+  tree_grid_cz = chunk_cz;
+}
+
+static uint16_t get_tree_feature_block_at(int x, int y, int z) {
+  int cell_x = div_floor(x, TREE_CELL);
+  int cell_z = div_floor(z, TREE_CELL);
+  uint16_t leaf_block = 0xFFFF;
+  if (tree_grid_active) {
+    int base_cell_x = tree_grid_cx * (16 / TREE_CELL);
+    int base_cell_z = tree_grid_cz * (16 / TREE_CELL);
+    int gx0 = cell_x - base_cell_x + 1;
+    int gz0 = cell_z - base_cell_z + 1;
+    for (int dz = -1; dz <= 1; dz++) {
+      int gz = gz0 + dz;
+      if (gz < 0 || gz >= 6) continue;
+      for (int dx = -1; dx <= 1; dx++) {
+        int gx = gx0 + dx;
+        if (gx < 0 || gx >= 6) continue;
+        const FeatureCellEntry *e = &tree_grid[gz][gx];
+        if (!e->valid) continue;
+        if (x < e->root_x - 4 || x > e->root_x + 4 || z < e->root_z - 4 || z > e->root_z + 4) continue;
+        if (y < e->base_y || y > e->base_y + (int)e->trunk_h + 2) continue;
+        uint8_t is_log = 0;
+        uint16_t b = tree_cell_block_at(e, x, y, z, &is_log);
+        if (b == 0xFFFF) continue;
+        if (is_log) return b;
+        if (leaf_block == 0xFFFF) leaf_block = b;
+      }
+    }
+    return leaf_block;
+  }
+  for (int dz = -1; dz <= 1; dz++) {
+    for (int dx = -1; dx <= 1; dx++) {
+      FeatureCellEntry *e = get_tree_cell(cell_x + dx, cell_z + dz);
+      if (!e->valid) continue;
+      if (x < e->root_x - 4 || x > e->root_x + 4 || z < e->root_z - 4 || z > e->root_z + 4) continue;
+      if (y < e->base_y || y > e->base_y + (int)e->trunk_h + 2) continue;
+      uint8_t is_log = 0;
+      uint16_t b = tree_cell_block_at(e, x, y, z, &is_log);
+      if (b == 0xFFFF) continue;
+      if (is_log) return b;
+      if (leaf_block == 0xFFFF) leaf_block = b;
+    }
+  }
+  return leaf_block;
+}
+
+static void load_nether_fungus_cell(FeatureCellEntry *e, int cell_x, int cell_z) {
+  e->valid = 0;
+  uint64_t hh = splitmix64(
+    ((uint64_t)(uint32_t)cell_x * 0x9E3779B97F4A7C15ULL) ^
+    ((uint64_t)(uint32_t)cell_z * 0xBF58476D1CE4E5B9ULL) ^
+    ((uint64_t)(uint32_t)world_seed * 0x94D049BB133111EBULL) ^
+    0x71C3E5A9B2D4F607ULL);
+  int ox = (int)(hh & 3ULL);
+  int oz = (int)((hh >> 2) & 3ULL);
+  uint32_t rnd = (uint32_t)(hh >> 32);
+  e->root_x = cell_x * TREE_CELL + ox;
+  e->root_z = cell_z * TREE_CELL + oz;
+  e->hash = rnd;
+  uint8_t biome = getChunkNetherBiome((short)div_floor(e->root_x, 16), (short)div_floor(e->root_z, 16));
+  if (biome != W_crimson_forest && biome != W_warped_forest) return;
+  if (((rnd >> 8) & 0xFF) >= 72) return;
+  double fn = octave_sample(&surface_noise, (double)e->root_x * 0.015, 0, (double)e->root_z * 0.015);
+  int floor_h = 60 + (int)(fn * 35.0);
+  if (floor_h < 15) floor_h = 15;
+  if (floor_h < 32 || floor_h > 120) return;
+  double pool_n = octave_sample(&detail_noise, (double)e->root_x * 0.01, 0, (double)e->root_z * 0.01);
+  if (pool_n > 0.5 && floor_h > 90) return;
+  e->base_y = floor_h + 1;
+  e->kind = (biome == W_crimson_forest) ? TF_CRIMSON_FUNGUS : TF_WARPED_FUNGUS;
+  e->variant = (uint8_t)((rnd >> 16) & 0xFF);
+  e->trunk_h = 5 + (e->variant % 4);
+  e->valid = 1;
+}
+
+static TLS_STORAGE uint8_t fungus_cache_rr = 0;
+
+static FeatureCellEntry *get_nether_fungus_cell(int cell_x, int cell_z) {
+  uint32_t h = (uint32_t)cell_x * 73856093u ^ (uint32_t)cell_z * 19349663u;
+  uint32_t set = (h ^ (h >> 16)) & (TREE_CACHE_SETS - 1);
+  int base = (int)set * TREE_CACHE_WAYS;
+  FeatureCellEntry *e = NULL;
+  for (int w = 0; w < TREE_CACHE_WAYS; w++) {
+    FeatureCellEntry *cand = &nether_fungus_cache[base + w];
+    if (cand->loaded && cand->cell_x == cell_x && cand->cell_z == cell_z) return cand;
+    if (!cand->loaded && e == NULL) e = cand;
+  }
+  if (e == NULL) e = &nether_fungus_cache[base + (fungus_cache_rr++ & (TREE_CACHE_WAYS - 1))];
+  e->cell_x = cell_x;
+  e->cell_z = cell_z;
+  e->loaded = 1;
+  load_nether_fungus_cell(e, cell_x, cell_z);
+  return e;
+}
+
+static uint16_t get_nether_fungus_block_at(int x, int y, int z, int floor_h) {
+  if (y < floor_h - 16 || y > floor_h + 26) return 0xFFFF;
+  int cell_x = div_floor(x, TREE_CELL);
+  int cell_z = div_floor(z, TREE_CELL);
+  uint16_t cap_block = 0xFFFF;
+  for (int dz = -1; dz <= 1; dz++) {
+    for (int dx = -1; dx <= 1; dx++) {
+      FeatureCellEntry *e = get_nether_fungus_cell(cell_x + dx, cell_z + dz);
+      if (!e->valid) continue;
+      if (x < e->root_x - 4 || x > e->root_x + 4 || z < e->root_z - 4 || z > e->root_z + 4) continue;
+      if (y < e->base_y || y > e->base_y + (int)e->trunk_h + 2) continue;
+      uint8_t is_log = 0;
+      uint16_t b = tree_cell_block_at(e, x, y, z, &is_log);
+      if (b == 0xFFFF) continue;
+      if (is_log) return b;
+      if (cap_block == 0xFFFF) cap_block = b;
+    }
+  }
+  return cap_block;
+}
+
+static uint16_t pick_flower(uint32_t idx, uint8_t count) {
+  static const uint16_t flowers[13] = {
+    B_dandelion, B_poppy, B_blue_orchid, B_allium, B_azure_bluet,
+    B_red_tulip, B_orange_tulip, B_white_tulip, B_pink_tulip, B_oxeye_daisy,
+    B_cornflower, B_lily_of_the_valley, B_torchflower
+  };
+  if (count == 0 || count > 13) count = 13;
+  return flowers[idx % count];
+}
+
+static uint16_t get_surface_block_for_biome(int x, int z, uint8_t height, uint8_t biome) {
+  switch (biome) {
+    case W_desert:
+      return B_sand;
+    case W_badlands:
+    case W_eroded_badlands:
+      return B_red_sand;
+    case W_swamp:
+    case W_mangrove_swamp:
+      if (height == 64 && isSwampWaterHole(x, z)) return B_water;
+      return B_mud;
+    case W_ice_spikes:
+      return B_snow_block;
+    case W_snowy_slopes:
+      return B_snow_block;
+    case W_frozen_peaks:
+    case W_jagged_peaks:
+      return B_snow_block;
+    case W_stony_peaks:
+      return B_stone;
+    default:
+      return B_grass_block;
+  }
+}
+
+static uint16_t get_underwater_floor_block(int x, int y, int z, int height, uint8_t biome) {
+  if (biome == W_desert) return B_sand;
+  if (biome == W_badlands || biome == W_eroded_badlands) {
+    if (y == height) return B_red_sand;
+    return getBadlandsStrataBlock(x, y, z);
+  }
+  if (biome == W_swamp || biome == W_mangrove_swamp) {
+    return (y == height) ? B_mud : B_dirt;
+  }
+  uint32_t h = feature_coord_hash3(x, y, z, 0x51F3u);
+  int r = (int)(h & 0xFFu);
+  if (y == height) {
+    return (r < 200) ? B_sand : B_gravel;
+  }
+  if (y == height - 1) {
+    if (r < 100) return B_sand;
+    if (r < 180) return B_gravel;
+    return B_dirt;
+  }
+  if (r < 50) return B_sand;
+  if (r < 150) return B_gravel;
+  return B_dirt;
+}
+static uint16_t get_ground_cover_block_at(int x, int z, uint8_t height, uint8_t biome) {
+  uint32_t h = feature_coord_hash(x, z, 0x2C9E7u);
+  uint8_t r = (uint8_t)(h & 0xFFu);
+  uint32_t fl = h >> 8;
+  if (isColdSurfaceBiome(biome)) {
+    if (biome == W_snowy_taiga) {
+      if (r < 38) return B_fern;
+      if (r < 58) return B_short_grass;
+      return B_snow;
+    }
+    if (biome == W_grove) {
+      if (r < 20) return B_fern;
+      if (r < 32) return B_short_grass;
+      return B_snow;
+    }
+    if (biome == W_snowy_plains) {
+      if (r < 18) return B_short_grass;
+      if (r < 26) return B_fern;
+      return B_snow;
+    }
+    if (biome == W_snowy_slopes || biome == W_ice_spikes) return B_snow;
+    return B_snow;
+  }
+  switch (biome) {
+    case W_plains:
+      if (r < 38) return B_short_grass;
+      if (r >= 230 && r < 238) return pick_flower(fl, 8);
+      return 0xFFFF;
+    case W_sunflower_plains:
+      if (r < 70) return B_short_grass;
+      if (r >= 200 && r < 220) return B_dandelion;
+      if (r >= 220 && r < 230) return B_oxeye_daisy;
+      return 0xFFFF;
+    case W_forest:
+      if (r < 51) return B_short_grass;
+      if (r < 64) return B_fern;
+      if (r >= 220 && r < 230) return pick_flower(fl, 10);
+      return 0xFFFF;
+    case W_flower_forest:
+      if (r < 45) return B_short_grass;
+      if (r < 200) return pick_flower(fl, 13);
+      return 0xFFFF;
+    case W_birch_forest:
+      if (r < 38) return B_short_grass;
+      if (r < 52) return B_fern;
+      if (r >= 224 && r < 234) return pick_flower(fl, 5);
+      return 0xFFFF;
+    case W_dark_forest:
+      if (r < 38) return B_short_grass;
+      if (r < 52) return B_fern;
+      if (r >= 224 && r < 234) return pick_flower(fl, 8);
+      return 0xFFFF;
+    case W_taiga:
+    case W_old_growth_pine_taiga:
+      if (r < 64) return B_fern;
+      if (r < 90) return B_short_grass;
+      if (r >= 240 && r < 245) return B_bush;
+      if (r >= 230 && r < 236) return pick_flower(fl, 4);
+      return 0xFFFF;
+    case W_jungle:
+    case W_bamboo_jungle:
+      if (r < 77) return B_fern;
+      if (r < 102) return B_short_grass;
+      if (r >= 102 && r < 114) return pick_flower(fl, 4);
+      if (r >= 240 && r < 245) return B_bush;
+      return 0xFFFF;
+    case W_savanna:
+    case W_windswept_savanna:
+      if (r < 51) return B_tall_dry_grass;
+      if (r < 71) return B_short_dry_grass;
+      if (r >= 250 && r < 253) return B_dandelion;
+      return 0xFFFF;
+    case W_swamp:
+    case W_mangrove_swamp:
+      if (height == 64 && isSwampWaterHole(x, z)) return 0xFFFF;
+      if (r < 30) return B_short_grass;
+      if (r < 55) return B_fern;
+      if (r >= 230 && r < 236) return B_blue_orchid;
+      if (r >= 236 && r < 242) return B_bush;
+      return 0xFFFF;
+    case W_meadow:
+      if (r < 77) return B_short_grass;
+      if (r < 115) return B_dandelion;
+      if (r < 141) return pick_flower(fl, 13);
+      if (r < 154) return B_cornflower;
+      if (r < 190) return pick_flower(fl, 13);
+      return 0xFFFF;
+    case W_cherry_grove:
+      if (r < 38) return B_short_grass;
+      if (r < 49) return B_fern;
+      if (r >= 230 && r < 240) return pick_flower(fl, 5);
+      return 0xFFFF;
+    case W_windswept_forest:
+      if (r < 30) return B_short_grass;
+      if (r < 45) return B_fern;
+      return 0xFFFF;
+    case W_windswept_hills:
+      if (r < 25) return B_short_grass;
+      if (r < 40) return B_fern;
+      return 0xFFFF;
+    default:
+      return 0xFFFF;
+  }
+}
+
+uint16_t getTerrainAtFromCache (int x, int y, int z, ChunkAnchor anchor, uint8_t height) {
   if (y >= 55 && y <= 140) {
     uint16_t vb = getVillageBlockAt(x, y, z, height);
     if (vb != 0xFFFF) return vb;
   }
 
-  // Fast-path: skip structure function calls when y is outside their ranges.
   if (y >= 16 && y <= 48) {
     uint16_t stronghold_block = getStrongholdBlockAt(x, y, z);
     if (stronghold_block != STRONGHOLD_NONE) return stronghold_block;
@@ -1875,1002 +3099,47 @@ uint16_t getTerrainAtFromCache (int x, int y, int z, int rx, int rz, ChunkAnchor
     if (dungeon_block != DUNGEON_NONE) return dungeon_block;
   }
 
-  if (y >= 64 && y >= height) switch (anchor.biome) {
-    case W_plains: { // Generate oak trees and grass in plains
-
-      // Tree generation - check if feature is valid (not skipped)
-      if (feature.y == 255) goto plains_vegetation;  // Feature was skipped
-      
-      // Don't generate trees underwater or on mountains
-      if (feature.y < 64 || feature.y > 120) goto plains_vegetation;
-
-      // Increased tree spawn rate: 85% chance (was 75%)
-      if ((anchor.hash & 0x0F) <= 12) {
-        // Add random height variation: ±1 block
-        int height_var = (anchor.hash >> (x + z)) & 3;  // 0-3
-        int height_adjust = (height_var == 0) ? -1 : (height_var == 3) ? 1 : 0;
-
-        // Handle tree trunk and dirt
-        if (x == feature.x && z == feature.z) {
-          if (y == feature.y - 1) return B_dirt;
-          if (y >= feature.y && y < feature.y + 4 + feature.variant + height_adjust) return B_oak_log;
-        }
-
-        // Get X/Z distance from center of tree
-        uint8_t dx = x > feature.x ? x - feature.x : feature.x - x;
-        uint8_t dz = z > feature.z ? z - feature.z : feature.z - z;
-        uint8_t dist = dx + dz;
-
-        // Oak canopy - wider leaves (radius 3 instead of 2) for fuller appearance
-        uint8_t trunk_top = feature.y + 4 + feature.variant + height_adjust;
-        // Leaves start 2 blocks below trunk top, wider canopy
-        if (y == trunk_top - 2 && dist <= 3) {
-          if (dist == 3 && (dx == 3 || dz == 3)) break;
-          return B_oak_leaves;
-        }
-        // Middle layers - wider
-        if (y == trunk_top - 1 && dist <= 3) {
-          if (dist == 3 && (dx == 3 || dz == 3)) break;
-          return B_oak_leaves;
-        }
-        if (y == trunk_top && dist <= 3) {
-          if (dist == 3 && (dx == 3 || dz == 3)) break;
-          return B_oak_leaves;
-        }
-        // Top layer - slightly smaller
-        if (y == trunk_top + 1 && dist <= 2) return B_oak_leaves;
-      }
-
-      plains_vegetation:
-      // Random vegetation and flowers (spawns everywhere, not just near trees)
-      if (y == height) return B_grass_block;
-
-      if (y == height + 1) {
-        // Use position-based hash for consistent random decoration
-        uint8_t decor_hash = (anchor.hash >> (x + z)) & 255;
-        uint8_t flower_hash = (anchor.hash >> ((x * z) & 7)) & 255;
-
-        // 15% chance for short grass
-        if (decor_hash < 38) return B_short_grass;
-
-        // 2% chance for flowers (scattered randomly)
-        if (decor_hash >= 230 && decor_hash < 235) {
-          uint8_t flower_type = flower_hash % 6;
-          if (flower_type == 0) return B_dandelion;
-          if (flower_type == 1) return B_poppy;
-          if (flower_type == 2) return B_azure_bluet;
-          if (flower_type == 3) return B_oxeye_daisy;
-          if (flower_type == 4) return B_cornflower;
-          if (flower_type == 5) return B_allium;
-        }
-      }
-
-      return B_air;
-    }
-    
-    case W_forest: { // Generate oak and birch trees in forests
-
-      // Tree generation - check if feature is valid
-      if (feature.y == 255) goto forest_vegetation;
-      
-      // Don't generate trees underwater or on mountains
-      if (feature.y < 64 || feature.y > 120) goto forest_vegetation;
-
-      // Increased tree spawn rate: 90% chance (was 50%)
-      if ((anchor.hash & 0x07) <= 6) {
-        // Use hash to decide between oak and birch
-        uint8_t is_birch = (anchor.hash >> 3) & 1;
-
-        // Add random height variation: ±1 block
-        int height_var = (anchor.hash >> (x + z)) & 3;
-        int height_adjust = (height_var == 0) ? -1 : (height_var == 3) ? 1 : 0;
-
-        if (x == feature.x && z == feature.z) {
-          if (y == feature.y - 1) return B_dirt;
-          // Birch trees are taller with distinctive white bark
-          if (is_birch) {
-            if (y >= feature.y && y < feature.y + 5 + feature.variant + height_adjust) return B_birch_log;
-          } else {
-            if (y >= feature.y && y < feature.y + 4 + feature.variant + height_adjust) return B_oak_log;
-          }
-        }
-
-        // Get X/Z distance from center of tree
-        uint8_t dx = x > feature.x ? x - feature.x : feature.x - x;
-        uint8_t dz = z > feature.z ? z - feature.z : feature.z - z;
-        uint8_t dist = dx + dz;
-
-        // Generate leaf clusters
-        if (is_birch) {
-          // Birch leaves - wider canopy (radius 3), sparse and spread out
-          uint8_t trunk_top = feature.y + 5 + feature.variant + height_adjust;
-          // Leaves start 2 blocks below trunk top, wider canopy
-          if (y == trunk_top - 2 && dist <= 3) {
-            if (dist == 3 && (dx == 3 || dz == 3)) break;
-            return B_birch_leaves;
-          }
-          // Main canopy layers - wider
-          if (y == trunk_top - 1 && dist <= 3) {
-            if (dist == 3 && (dx == 3 || dz == 3)) break;
-            return B_birch_leaves;
-          }
-          if (y == trunk_top && dist <= 3) {
-            if (dist == 3 && (dx == 3 || dz == 3)) break;
-            return B_birch_leaves;
-          }
-          // Top layer - slightly smaller
-          if (y == trunk_top + 1 && dist <= 2) return B_birch_leaves;
-          // Occasional lower leaves - wider
-          if (y == trunk_top - 3 && dist == 3 && (dx == 3 || dz == 3)) {
-            if ((anchor.hash >> (y + x + z)) & 1) return B_birch_leaves;
-          }
-        } else {
-          // Oak leaves - wider rounded canopy (radius 3)
-          uint8_t trunk_top = feature.y + 4 + feature.variant + height_adjust;
-          // Leaves start 2 blocks below trunk top, wider canopy
-          if (y == trunk_top - 2 && dist <= 3) {
-            if (dist == 3 && (dx == 3 || dz == 3)) break;
-            return B_oak_leaves;
-          }
-          // Middle layers - wider
-          if (y == trunk_top - 1 && dist <= 3) {
-            if (dist == 3 && (dx == 3 || dz == 3)) break;
-            return B_oak_leaves;
-          }
-          if (y == trunk_top && dist <= 3) {
-            if (dist == 3 && (dx == 3 || dz == 3)) break;
-            return B_oak_leaves;
-          }
-          // Top layer - slightly smaller
-          if (y == trunk_top + 1 && dist <= 2) return B_oak_leaves;
-        }
-      }
-
-      forest_vegetation:
-      // Random vegetation and flowers (spawns everywhere)
-      if (y == height) return B_grass_block;
-      
-      if (y == height + 1) {
-        uint8_t decor_hash = (anchor.hash >> (x + z)) & 255;
-        uint8_t flower_hash = (anchor.hash >> ((x * z) & 7)) & 255;
-
-        // 20% chance for short grass
-        if (decor_hash < 51) return B_short_grass;
-
-        // 3% chance for flowers (forests have more flowers)
-        if (decor_hash >= 220 && decor_hash < 228) {
-          uint8_t flower_type = flower_hash % 8;
-          if (flower_type == 0) return B_dandelion;
-          if (flower_type == 1) return B_poppy;
-          if (flower_type == 2) return B_azure_bluet;
-          if (flower_type == 3) return B_oxeye_daisy;
-          if (flower_type == 4) return B_allium;
-          if (flower_type == 5) return B_red_tulip;
-          if (flower_type == 6) return B_orange_tulip;
-          if (flower_type == 7) return B_lily_of_the_valley;
-        }
-      }
-
-      return B_air;
-    }
-
-    case W_taiga: // Generate spruce trees in taiga
-    case W_old_growth_pine_taiga: {
-
-      // Tree generation - check if feature is valid
-      if (feature.y == 255) goto taiga_vegetation;
-      
-      // Don't generate trees underwater or on mountains
-      if (feature.y < 64 || feature.y > 120) goto taiga_vegetation;
-
-      // Increased tree spawn rate: 85% chance (was ~50%)
-      if ((anchor.hash & 0x07) <= 6) {
-        // Add random height variation: ±1 block
-        int height_var = (anchor.hash >> (x + z)) & 3;
-        int height_adjust = (height_var == 0) ? -1 : (height_var == 3) ? 1 : 0;
-
-        // Spruce trees are tall and conical
-        if (x == feature.x && z == feature.z) {
-          if (y == feature.y - 1) return B_dirt;
-          if (y >= feature.y && y < feature.y + 6 + feature.variant * 2 + height_adjust) return B_spruce_log;
-        }
-
-        // Get X/Z distance from center of tree
-        uint8_t dx = x > feature.x ? x - feature.x : feature.x - x;
-        uint8_t dz = z > feature.z ? z - feature.z : feature.z - z;
-        uint8_t dist = dx + dz;
-
-        // Conical spruce leaves - moved down by 1 block for fuller appearance
-        uint8_t leaf_base = feature.y + 2;
-        uint8_t leaf_top = feature.y + 8 + feature.variant * 2 + height_adjust;
-
-        // Spruce tree leaves form a cone shape
-        if (y >= leaf_base && y <= leaf_top) {
-          int dist_from_top = leaf_top - y;
-          int max_radius = (dist_from_top / 2) + 1;
-          if (dist <= max_radius && dist > 0) {
-            return B_spruce_leaves;
-          }
-        }
-        // Top of the tree
-        if (y == leaf_top + 1 && dist == 0) return B_spruce_leaves;
-      }
-
-      taiga_vegetation:
-      // Random vegetation (spawns everywhere)
-      if (y == height) return B_grass_block;
-      
-      if (y == height + 1) {
-        uint8_t decor_hash = (anchor.hash >> (x + z)) & 255;
-
-        // 25% chance for ferns (taiga has lots of ferns)
-        if (decor_hash < 64) return B_fern;
-
-        // 10% chance for short grass
-        if (decor_hash >= 64 && decor_hash < 90) return B_short_grass;
-
-        // 2% chance for berries (bush)
-        if (decor_hash >= 240 && decor_hash < 245) return B_bush;
-      }
-
-      return B_air;
-    }
-
-    case W_snowy_taiga: { // Generate spruce trees with snow in cold taiga
-
-      // Tree generation - check if feature is valid
-      if (feature.y == 255) goto snowy_taiga_vegetation;
-      
-      // Don't generate trees underwater or on mountains
-      if (feature.y < 64 || feature.y > 120) goto snowy_taiga_vegetation;
-
-      // Increased tree spawn rate: 85% chance
-      if ((anchor.hash & 0x07) <= 6) {
-        // Add random height variation: ±1 block
-        int height_var = (anchor.hash >> (x + z)) & 3;
-        int height_adjust = (height_var == 0) ? -1 : (height_var == 3) ? 1 : 0;
-
-        if (x == feature.x && z == feature.z) {
-          if (y == feature.y - 1) return B_dirt;
-          if (y >= feature.y && y < feature.y + 5 + feature.variant * 2 + height_adjust) return B_spruce_log;
-        }
-
-        // Get X/Z distance from center of tree
-        uint8_t dx = x > feature.x ? x - feature.x : feature.x - x;
-        uint8_t dz = z > feature.z ? z - feature.z : feature.z - z;
-        uint8_t dist = dx + dz;
-
-        // Conical spruce leaves with snow - moved down by 1 block
-        uint8_t leaf_base = feature.y + 1;
-        uint8_t leaf_top = feature.y + 7 + feature.variant * 2 + height_adjust;
-
-        if (y >= leaf_base && y <= leaf_top) {
-          int dist_from_top = leaf_top - y;
-          int max_radius = (dist_from_top / 2) + 1;
-          if (dist <= max_radius && dist > 0) {
-            return B_spruce_leaves;
-          }
-        }
-        if (y == leaf_top + 1 && dist == 0) return B_spruce_leaves;
-      }
-
-      snowy_taiga_vegetation:
-      // Random vegetation (spawns everywhere)
-      if (y == height) return B_grass_block;
-      
-      if (y == height + 1) {
-        uint8_t decor_hash = (anchor.hash >> (x + z)) & 255;
-
-        // 15% chance for ferns
-        if (decor_hash < 38) return B_fern;
-
-        // 8% chance for short grass (appears under snow layer)
-        if (decor_hash >= 38 && decor_hash < 58) return B_short_grass;
-      }
-
-      return B_air;
-    }
-
-    case W_jungle: // Generate jungle trees with vines
-    case W_bamboo_jungle: {
-
-      // Tree generation - check if feature is valid
-      if (feature.y == 255) goto jungle_vegetation;
-      
-      // Don't generate trees underwater or on mountains
-      if (feature.y < 64 || feature.y > 120) goto jungle_vegetation;
-
-      // Increased tree spawn rate: 80% chance
-      if ((anchor.hash & 0x07) <= 5) {
-        // Add random height variation: ±2 blocks for jungle trees (they vary more)
-        int height_var = (anchor.hash >> (x + z)) & 3;
-        int height_adjust = (height_var == 0) ? -2 : (height_var == 3) ? 2 : ((height_var == 1) ? -1 : 1);
-
-        // Jungle trees are very tall with 2x2 trunks
-        int base_x = feature.x & ~1;
-        int base_z = feature.z & ~1;
-        int trunk_height = 10 + feature.variant * 4 + height_adjust;
-
-        // 2x2 trunk
-        if (x >= base_x && x < base_x + 2 && z >= base_z && z < base_z + 2) {
-          if (y == feature.y - 1) return B_dirt;
-          if (y >= feature.y && y < feature.y + trunk_height) return B_jungle_log;
-        }
-
-        // Get Manhattan distance from tree center (use feature position as center
-        // to keep canopy within minichunk bounds)
-        int cx = feature.x;
-        int cz = feature.z;
-        int dx = x > cx ? x - cx : cx - x;
-        int dz = z > cz ? z - cz : cz - z;
-        int dist = dx + dz;
-
-        // Large jungle leaf canopy - tall, wide, organic shape (Manhattan distance)
-        int trunk_top = feature.y + trunk_height;
-        int leaf_base = trunk_top - 5;
-        int leaf_top = trunk_top + 4;
-
-        // Main canopy: tall layered structure with bulging middle
-        if (y >= leaf_base && y <= leaf_top) {
-          int layer = y - leaf_base;
-          int total_layers = leaf_top - leaf_base + 1; // 10 layers
-          // Taper at bottom and top, bulge in middle; max radius 3
-          // to stay within minichunk bounds (center +/- 3 fits in 0-7)
-          int max_radius;
-          if (layer <= 1) max_radius = 2;
-          else if (layer <= 7) max_radius = 3;
-          else max_radius = 2;
-
-          if (dist <= max_radius) {
-            // Cut corners on outer layers for rounder shape
-            if ((y == leaf_base || y == leaf_top) && dist == max_radius) {
-              if (dx == max_radius || dz == max_radius) break;
-            }
-            return B_jungle_leaves;
-          }
-        }
-        // Dome on top
-        if (y == leaf_top + 1 && dist <= 2) return B_jungle_leaves;
-        if (y == leaf_top + 2 && dist <= 1) return B_jungle_leaves;
-      }
-
-      jungle_vegetation:
-      // Random vegetation (spawns everywhere)
-      if (y == height) return B_grass_block;
-      
-      if (y == height + 1) {
-        uint8_t decor_hash = (anchor.hash >> (x + z)) & 255;
-
-        // 30% chance for ferns (jungles have lots of vegetation)
-        if (decor_hash < 77) return B_fern;
-
-        // 10% chance for tall grass
-        if (decor_hash >= 77 && decor_hash < 102) return B_short_grass;
-
-        // 2% chance for melon stems (bush as placeholder)
-        if (decor_hash >= 240 && decor_hash < 245) return B_bush;
-      }
-
-      return B_air;
-    }
-
-    case W_savanna: { // Generate acacia trees in savanna
-
-      // Tree generation - check if feature is valid
-      if (feature.y == 255) goto savanna_vegetation;
-      
-      // Don't generate trees underwater or on mountains
-      if (feature.y < 64 || feature.y > 120) goto savanna_vegetation;
-
-      // Increased tree spawn rate: 85% chance
-      if ((anchor.hash & 0x07) <= 6) {
-        // Add random height variation: ±1 block
-        int height_var = (anchor.hash >> (x + z)) & 3;
-        int height_adjust = (height_var == 0) ? -1 : (height_var == 3) ? 1 : 0;
-
-        // Acacia trees have a distinctive curved shape
-        int trunk_height = 4 + feature.variant + height_adjust;
-
-        // Main trunk (straight part)
-        if (x == feature.x && z == feature.z) {
-          if (y == feature.y - 1) return B_dirt;
-          if (y >= feature.y && y < feature.y + trunk_height) return B_acacia_log;
-        }
-
-        // Curved trunk section (extends in +X direction)
-        for (int i = 1; i <= 3; i++) {
-          if (x == feature.x + i && z == feature.z) {
-            if (y >= feature.y + trunk_height && y < feature.y + trunk_height + 2) {
-              return B_acacia_log;
-            }
-          }
-        }
-
-        // Get distance from canopy center (offset from trunk)
-        uint8_t canopy_cx = feature.x + 2;
-        uint8_t dx = x > canopy_cx ? x - canopy_cx : canopy_cx - x;
-        uint8_t dz = z > feature.z ? z - feature.z : feature.z - z;
-        uint8_t dist = dx + dz;
-
-        // Acacia leaf canopy (wide, flat umbrella shape) - moved down by 1 block
-        uint8_t canopy_y = feature.y + trunk_height + 1;
-        if (y >= canopy_y && y <= canopy_y + 1) {
-          if (dist <= 3) {
-            if (y == canopy_y && dist == 3) break;
-            return B_acacia_leaves;
-          }
-        }
-        // Top layer
-        if (y == canopy_y + 2 && dist <= 2) return B_acacia_leaves;
-      }
-
-      savanna_vegetation:
-      // Random vegetation (spawns everywhere)
-      if (y == height) return B_grass_block;
-      
-      if (y == height + 1) {
-        uint8_t decor_hash = (anchor.hash >> (x + z)) & 255;
-
-        // 20% chance for tall dry grass
-        if (decor_hash < 51) return B_tall_dry_grass;
-
-        // 8% chance for short dry grass
-        if (decor_hash >= 51 && decor_hash < 71) return B_short_dry_grass;
-
-        // 1% chance for dandelions (hardy flowers)
-        if (decor_hash >= 250 && decor_hash < 253) return B_dandelion;
-      }
-
-      return B_air;
-    }
-
-    case W_dark_forest: { // Generate dark oak trees (2x2 trunks)
-
-      // Tree generation - check if feature is valid
-      if (feature.y == 255) goto dark_forest_vegetation;
-      
-      // Don't generate trees underwater
-      if (feature.y < 64) goto dark_forest_vegetation;
-
-      // Increased tree spawn rate: 90% chance
-      if ((anchor.hash & 0x07) <= 6) {
-        // Add random height variation: ±1 block
-        int height_var = (anchor.hash >> (x + z)) & 3;
-        int height_adjust = (height_var == 0) ? -1 : (height_var == 3) ? 1 : 0;
-
-        // Dark oak trees have 2x2 trunks
-        int base_x = feature.x & ~1;
-        int base_z = feature.z & ~1;
-        int trunk_height = 6 + feature.variant + height_adjust;
-
-        if (x >= base_x && x < base_x + 2 && z >= base_z && z < base_z + 2) {
-          if (y == feature.y - 1) return B_dirt;
-          if (y >= feature.y && y < feature.y + trunk_height) return B_dark_oak_log;
-        }
-
-        // Get Manhattan distance from tree center (use feature position as center
-        // to keep canopy within minichunk bounds)
-        int cx = feature.x;
-        int cz = feature.z;
-        int dx = x > cx ? x - cx : cx - x;
-        int dz = z > cz ? z - cz : cz - z;
-        int dist = dx + dz;
-
-        // Dark oak canopy - dome shape (Manhattan distance)
-        int canopy_base = feature.y + trunk_height - 1;
-        if (y >= canopy_base && y <= canopy_base + 3) {
-          int layer = y - canopy_base;
-          // Taper from radius 3 at bottom to 1 at top
-          int max_radius = (layer == 0) ? 3 : (layer == 1) ? 2 : 1;
-          if (dist <= max_radius && dist > 0) {
-            return B_dark_oak_leaves;
-          }
-        }
-        // Top of canopy
-        if (y == canopy_base + 4 && dist <= 1) return B_dark_oak_leaves;
-      }
-
-      dark_forest_vegetation:
-      // Random vegetation (spawns everywhere)
-      if (y == height) return B_grass_block;
-      
-      if (y == height + 1) {
-        uint8_t decor_hash = (anchor.hash >> (x + z)) & 255;
-
-        // 15% chance for short grass (dark forest has dense ground cover)
-        if (decor_hash < 38) return B_short_grass;
-      }
-
-      return B_air;
-    }
-
-    case W_birch_forest: { // Generate only birch trees
-
-      // Tree generation - check if feature is valid
-      if (feature.y == 255) goto birch_forest_vegetation;
-      
-      // Don't generate trees underwater
-      if (feature.y < 64) goto birch_forest_vegetation;
-
-      // Increased tree spawn rate: 90% chance
-      if ((anchor.hash & 0x07) <= 6) {
-        // Add random height variation: ±1 block
-        int height_var = (anchor.hash >> (x + z)) & 3;
-        int height_adjust = (height_var == 0) ? -1 : (height_var == 3) ? 1 : 0;
-
-        if (x == feature.x && z == feature.z) {
-          if (y == feature.y - 1) return B_dirt;
-          if (y >= feature.y && y < feature.y + 5 + feature.variant + height_adjust) return B_birch_log;
-        }
-
-        // Get X/Z distance from center of tree
-        uint8_t dx = x > feature.x ? x - feature.x : feature.x - x;
-        uint8_t dz = z > feature.z ? z - feature.z : feature.z - z;
-        uint8_t dist = dx + dz;
-
-        // Birch leaves - wider canopy (radius 3), sparse and spread out
-        uint8_t trunk_top = feature.y + 5 + feature.variant + height_adjust;
-        // Leaves start 2 blocks below trunk top, wider canopy
-        if (y == trunk_top - 2 && dist <= 3) {
-          if (dist == 3 && (dx == 3 || dz == 3)) break;
-          return B_birch_leaves;
-        }
-        // Main canopy layers - wider
-        if (y == trunk_top - 1 && dist <= 3) {
-          if (dist == 3 && (dx == 3 || dz == 3)) break;
-          return B_birch_leaves;
-        }
-        if (y == trunk_top && dist <= 3) {
-          if (dist == 3 && (dx == 3 || dz == 3)) break;
-          return B_birch_leaves;
-        }
-        // Top layer - slightly smaller
-        if (y == trunk_top + 1 && dist <= 2) return B_birch_leaves;
-        // Occasional lower leaves - wider
-        if (y == trunk_top - 3 && dist == 3 && (dx == 3 || dz == 3)) {
-          if ((anchor.hash >> (y + x + z)) & 1) return B_birch_leaves;
-        }
-      }
-
-      birch_forest_vegetation:
-      // Random vegetation (spawns everywhere)
-      if (y == height) return B_grass_block;
-      
-      if (y == height + 1) {
-        uint8_t decor_hash = (anchor.hash >> (x + z)) & 255;
-
-        // 15% chance for short grass
-        if (decor_hash < 38) return B_short_grass;
-      }
-
-      return B_air;
-    }
-
-    case W_cherry_grove: { // Generate cherry blossom trees
-
-      // Tree generation - check if feature is valid
-      if (feature.y == 255) goto cherry_grove_vegetation;
-      
-      // Don't generate trees underwater
-      if (feature.y < 64) goto cherry_grove_vegetation;
-
-      // Increased tree spawn rate: 85% chance
-      if ((anchor.hash & 0x07) <= 6) {
-        // Add random height variation: ±1 block
-        int height_var = (anchor.hash >> (x + z)) & 3;
-        int height_adjust = (height_var == 0) ? -1 : (height_var == 3) ? 1 : 0;
-
-        if (x == feature.x && z == feature.z) {
-          if (y == feature.y - 1) return B_dirt;
-          if (y >= feature.y && y < feature.y + 3 + feature.variant + height_adjust) return B_cherry_log;
-        }
-
-        // Get X/Z distance from center of tree
-        uint8_t dx = x > feature.x ? x - feature.x : feature.x - x;
-        uint8_t dz = z > feature.z ? z - feature.z : feature.z - z;
-        uint8_t dist = dx + dz;
-
-        // Cherry blossom canopy (wide, flat, with hanging edges) - moved down by 1 block
-        uint8_t trunk_top = feature.y + 3 + feature.variant + height_adjust;
-        // Leaves start 2 blocks below trunk top (was 1)
-        if (y == trunk_top - 2 && dist <= 3) {
-          if (dist == 3 && (dx == 3 || dz == 3)) break;
-          return B_cherry_leaves;
-        }
-        // Main canopy - wide and flat
-        if (y == trunk_top - 1 && dist <= 3) {
-          if (dist == 3) break;
-          return B_cherry_leaves;
-        }
-        if (y == trunk_top && dist <= 2) return B_cherry_leaves;
-        // Top layer
-        if (y == trunk_top + 1 && dist <= 2) return B_cherry_leaves;
-        // Hanging edges (petals falling)
-        if (y == trunk_top - 3 && dist == 3) {
-          if ((anchor.hash >> (x + z)) & 3) return B_cherry_leaves;
-        }
-      }
-
-      cherry_grove_vegetation:
-      // Random vegetation and flowers (spawns everywhere)
-      if (y == height) return B_grass_block;
-      
-      if (y == height + 1) {
-        uint8_t decor_hash = (anchor.hash >> (x + z)) & 255;
-        uint8_t flower_hash = (anchor.hash >> ((x * z) & 7)) & 255;
-
-        // 15% chance for short grass
-        if (decor_hash < 38) return B_short_grass;
-
-        // 3% chance for pink flowers
-        if (decor_hash >= 230 && decor_hash < 235) {
-          uint8_t flower_type = flower_hash % 3;
-          if (flower_type == 0) return B_pink_tulip;
-          if (flower_type == 1) return B_red_tulip;
-          if (flower_type == 2) return B_poppy;
-        }
-      }
-
-      return B_air;
-    }
-
-    case W_desert: { // Generate dead bushes and cacti in deserts
-
-      if (x != feature.x || z != feature.z) break;
-
-      if (feature.variant == 0) {
-        if (y == height + 1) return B_dead_bush;
-      } else if (y > height) {
-        // The size of the cactus is determined based on whether the terrain
-        // height is even or odd at the target location
-        if (height & 1 && y <= height + 3) return B_cactus;
-        if (y <= height + 2) return B_cactus;
-      }
-
-      break;
-
-    }
-
-    case W_mangrove_swamp: { // Generate lilypads and moss carpets in swamps
-
-      if (x == feature.x && z == feature.z && y == 64 && height < 63) {
-        return B_lily_pad;
-      }
-
-      if (y == height + 1) {
-        uint8_t dx = x > feature.x ? x - feature.x : feature.x - x;
-        uint8_t dz = z > feature.z ? z - feature.z : feature.z - z;
-        if (dx + dz < 4) return B_moss_carpet;
-      }
-
-      break;
-    }
-
-    case W_snowy_plains: { // Generate grass stubs and snow in snowy plains
-
-      if (x == feature.x && z == feature.z && y == height + 1 && height >= 64) {
-        return B_short_grass;
-      }
-
-      break;
-    }
-
-    case W_meadow: { // Generate dense flowers and tall grass in meadows
-
-      if (y == height) return B_grass_block;
-      
-      // Meadow decorations - very dense flowers and tall grass
-      if (y == height + 1) {
-        uint8_t decor_hash = (anchor.hash >> (x + z)) & 255;
-        
-        // 30% chance for short grass
-        if (decor_hash < 77) return B_short_grass;
-        
-        // 15% chance for dandelions (common in meadows)
-        if (decor_hash >= 77 && decor_hash < 115) return B_dandelion;
-        
-        // 10% chance for various flowers
-        if (decor_hash >= 115 && decor_hash < 141) {
-          uint8_t flower_type = (decor_hash >> 3) % 6;
-          if (flower_type == 0) return B_poppy;
-          if (flower_type == 1) return B_blue_orchid;
-          if (flower_type == 2) return B_allium;
-          if (flower_type == 3) return B_azure_bluet;
-          if (flower_type == 4) return B_red_tulip;
-          if (flower_type == 5) return B_oxeye_daisy;
-        }
-        
-        // 5% chance for cornflowers
-        if (decor_hash >= 141 && decor_hash < 154) return B_cornflower;
-        
-        // 3% chance for lilac (using bush as placeholder for tall flowers)
-        if (decor_hash >= 154 && decor_hash < 162) return B_bush;
-      }
-      
-      break;
-    }
-
-    case W_swamp: { // Generate swamp vegetation with oak trees and vines
-      
-      if (x == feature.x && z == feature.z && y == 64 && height < 63) {
-        return B_lily_pad;
-      }
-      
-      // Occasional oak trees with vines
-      if (feature.y >= 64 && x == feature.x && z == feature.z) {
-        if (y == feature.y - 1) return B_dirt;
-        if (y >= feature.y && y < feature.y + 4 + feature.variant) return B_oak_log;
-        // Vines on trunk
-        if (y > feature.y + 1 && y < feature.y + 4 + feature.variant) {
-          uint8_t vine_dx = x > feature.x ? x - feature.x : feature.x - x;
-          uint8_t vine_dz = z > feature.z ? z - feature.z : feature.z - z;
-          if (vine_dx == 1 && vine_dz == 0 && (anchor.hash >> y) & 1) return B_oak_leaves;
-          if (vine_dx == 0 && vine_dz == 1 && (anchor.hash >> y) & 1) return B_oak_leaves;
-        }
-      }
-      
-      // Oak canopy for swamp trees
-      if (feature.y >= 64) {
-        uint8_t dx = x > feature.x ? x - feature.x : feature.x - x;
-        uint8_t dz = z > feature.z ? z - feature.z : feature.z - z;
-        uint8_t dist = dx + dz;
-        uint8_t trunk_top = feature.y + 4 + feature.variant;
-        
-        // Leaves start partway up trunk
-        if (y == trunk_top - 1 && dist <= 2) {
-          if (dist == 2 && (dx == 2 || dz == 2)) break;
-          return B_oak_leaves;
-        }
-        // Middle layers
-        if (y == trunk_top && dist <= 2) {
-          if (dx == 2 && dz == 2) break;
-          return B_oak_leaves;
-        }
-        if (y == trunk_top + 1 && dist <= 2) {
-          if (dx == 2 && dz == 2) break;
-          return B_oak_leaves;
-        }
-        // Top layer
-        if (y == trunk_top + 2 && dist <= 1) return B_oak_leaves;
-      }
-      
-      break;
-    }
-
-    case W_windswept_forest: { // Generate spruce trees on windswept hills
-
-      if (feature.y < 64) break;
-
-      // Tall spruce trees adapted for windy conditions
-      if (x == feature.x && z == feature.z) {
-        if (y == feature.y - 1) return B_dirt;
-        if (y >= feature.y && y < feature.y + 7 + feature.variant) return B_spruce_log;
-      }
-
-      // Conical spruce leaves
-      uint8_t dx = x > feature.x ? x - feature.x : feature.x - x;
-      uint8_t dz = z > feature.z ? z - feature.z : feature.z - z;
-      uint8_t dist = dx + dz;
-      uint8_t leaf_top = feature.y + 10 + feature.variant;
-
-      if (y >= feature.y + 3 && y <= leaf_top) {
-        int dist_from_top = leaf_top - y;
-        int max_radius = (dist_from_top / 2) + 1;
-        if (dist <= max_radius && dist > 0) {
-          return B_spruce_leaves;
-        }
-      }
-
-      if (y == height) return B_grass_block;
-      break;
-    }
-
-    case W_windswept_savanna: { // Generate acacia trees in windswept savanna
-
-      if (feature.y < 64) break;
-
-      // Acacia trees with curved trunks
-      int trunk_height = 4 + feature.variant;
-
-      if (x == feature.x && z == feature.z) {
-        if (y == feature.y - 1) return B_dirt;
-        if (y >= feature.y && y < feature.y + trunk_height) return B_acacia_log;
-      }
-
-      // Curved trunk
-      for (int i = 1; i <= 3; i++) {
-        if (x == feature.x + i && z == feature.z) {
-          if (y >= feature.y + trunk_height && y < feature.y + trunk_height + 2) {
-            return B_acacia_log;
-          }
-        }
-      }
-
-      // Leaf canopy
-      uint8_t canopy_cx = feature.x + 2;
-      uint8_t dx = x > canopy_cx ? x - canopy_cx : canopy_cx - x;
-      uint8_t dz = z > feature.z ? z - feature.z : feature.z - z;
-      uint8_t dist = dx + dz;
-      uint8_t canopy_y = feature.y + trunk_height + 2;
-
-      if (y >= canopy_y && y <= canopy_y + 1 && dist <= 3) {
-        if (y == canopy_y && dist == 3) break;
-        return B_acacia_leaves;
-      }
-      if (y == canopy_y + 2 && dist <= 2) return B_acacia_leaves;
-
-      if (y == height) return B_grass_block;
-      break;
-    }
-
-    case W_snowy_slopes: { // Generate sparse spruce trees on snowy slopes
-
-      if (feature.y < 64) break;
-
-      // Small spruce trees adapted for snow
-      if (x == feature.x && z == feature.z) {
-        if (y == feature.y - 1) return B_dirt;
-        if (y >= feature.y && y < feature.y + 4 + feature.variant) return B_spruce_log;
-      }
-
-      // Compact leaf clusters
-      uint8_t dx = x > feature.x ? x - feature.x : feature.x - x;
-      uint8_t dz = z > feature.z ? z - feature.z : feature.z - z;
-      uint8_t dist = dx + dz;
-      uint8_t leaf_top = feature.y + 6 + feature.variant;
-
-      if (y >= feature.y + 2 && y <= leaf_top) {
-        int dist_from_top = leaf_top - y;
-        int max_radius = (dist_from_top / 2) + 1;
-        if (dist <= max_radius && dist > 0) {
-          return B_spruce_leaves;
-        }
-      }
-
-      if (y == height) return B_snow_block;
-      break;
-    }
-
-    case W_grove: { // Generate dense spruce forest in groves
-
-      if (feature.y < 64) break;
-
-      // Tall spruce trees
-      if (x == feature.x && z == feature.z) {
-        if (y == feature.y - 1) return B_dirt;
-        if (y >= feature.y && y < feature.y + 8 + feature.variant * 2) return B_spruce_log;
-      }
-
-      // Full spruce canopy
-      uint8_t dx = x > feature.x ? x - feature.x : feature.x - x;
-      uint8_t dz = z > feature.z ? z - feature.z : feature.z - z;
-      uint8_t dist = dx + dz;
-      uint8_t leaf_top = feature.y + 12 + feature.variant * 2;
-
-      if (y >= feature.y + 4 && y <= leaf_top) {
-        int dist_from_top = leaf_top - y;
-        int max_radius = (dist_from_top / 2) + 1;
-        if (dist <= max_radius && dist > 0) {
-          return B_spruce_leaves;
-        }
-      }
-
-      if (y == height) return B_grass_block;
-      break;
-    }
-
-    case W_flower_forest: { // Generate oak trees with abundant flowers
-
-      if (feature.y < 64) break;
-
-      // Oak trees
-      if (x == feature.x && z == feature.z) {
-        if (y == feature.y - 1) return B_dirt;
-        if (y >= feature.y && y < feature.y + 5 + feature.variant) return B_oak_log;
-      }
-
-      // Oak canopy
-      uint8_t dx = x > feature.x ? x - feature.x : feature.x - x;
-      uint8_t dz = z > feature.z ? z - feature.z : feature.z - z;
-      uint8_t dist = dx + dz;
-      uint8_t trunk_top = feature.y + 5 + feature.variant;
-
-      if (y == trunk_top - 1 && dist <= 2) {
-        if (dist == 2 && (dx == 2 || dz == 2)) break;
-        return B_oak_leaves;
-      }
-      if (y >= trunk_top && y <= trunk_top + 2 && dist <= 2) {
-        if (y == trunk_top + 2 && dist > 1) break;
-        return B_oak_leaves;
-      }
-
-      if (y == height) return B_grass_block;
-
-      // Dense flower coverage
-      if (y == height + 1) {
-        uint8_t decor_hash = (anchor.hash >> (x + z)) & 255;
-        if (decor_hash < 50) return B_short_grass;
-        if (decor_hash < 200) {
-          uint8_t flower = decor_hash % 12;
-          if (flower == 0) return B_dandelion;
-          if (flower == 1) return B_poppy;
-          if (flower == 2) return B_blue_orchid;
-          if (flower == 3) return B_allium;
-          if (flower == 4) return B_azure_bluet;
-          if (flower == 5) return B_red_tulip;
-          if (flower == 6) return B_orange_tulip;
-          if (flower == 7) return B_white_tulip;
-          if (flower == 8) return B_pink_tulip;
-          if (flower == 9) return B_oxeye_daisy;
-          if (flower == 10) return B_cornflower;
-          if (flower == 11) return B_lily_of_the_valley;
-        }
-      }
-      break;
-    }
-
-    case W_sunflower_plains: { // Generate sunflowers in plains
-
-      if (y == height) return B_grass_block;
-
-      if (y == height + 1) {
-        uint8_t decor_hash = (anchor.hash >> (x + z)) & 255;
-        if (decor_hash < 80) return B_short_grass;
-        // 8% chance for sunflower (using bush as placeholder)
-        if (decor_hash >= 100 && decor_hash < 120) return B_bush;
-      }
-      break;
-    }
-
-    case W_eroded_badlands: { // Generate cacti and dead bushes in eroded badlands
-
-      if (y == height) return B_terracotta;
-
-      if (y == height + 1) {
-        uint8_t decor_hash = (anchor.hash >> (x + z)) & 255;
-        if (decor_hash < 30) return B_cactus;
-        if (decor_hash < 50) return B_dead_bush;
-      }
-      break;
-    }
-
-    case W_ice_spikes: { // Generate ice spikes and packed ice
-
-      if (x == feature.x && z == feature.z && feature.y >= 64) {
-        // Ice spike
-        int spike_height = 10 + feature.variant * 5;
-        if (y >= height && y < height + spike_height) {
-          uint8_t spike_width = (spike_height - (y - height)) / 3;
-          uint8_t dx = x > feature.x ? x - feature.x : feature.x - x;
-          uint8_t dz = z > feature.z ? z - feature.z : feature.z - z;
-          if (dx <= spike_width && dz <= spike_width) {
-            return (y - height) < spike_height / 2 ? B_packed_ice : B_ice;
-          }
-        }
-      }
-
-      if (y == height) return B_snow_block;
-      break;
-    }
-
-    default: break;
+  if (y >= 64 && y > (int)height && y <= (int)height + 32) {
+    uint16_t feat = get_tree_feature_block_at(x, y, z);
+    if (feat != 0xFFFF) return feat;
   }
 
-  // Handle surface-level terrain (the very topmost blocks)
+  if (height >= 64 && y >= (int)height - 1 && y <= (int)height + 3) {
+    uint16_t boulder = getSurfaceBoulderBlockAt(x, y, z, height);
+    if (boulder != 0xFFFF) return boulder;
+    if (isColdSurfaceBiome(anchor.biome)) {
+      uint16_t patch = getColdPatchBlockAt(x, y, z, height);
+      if (patch != 0xFFFF) return patch;
+    }
+  }
+
   if (height >= 63) {
-    if (y == height) {
-      if (anchor.biome == W_swamp) return B_mud;
-      if (anchor.biome == W_desert) return B_sand;
-      return B_grass_block;
+    if (y == (int)height) {
+      return get_surface_block_for_biome(x, z, height, anchor.biome);
     }
-    // Snow layer on top of grass in snowy biomes
-    if (anchor.biome == W_snowy_plains || anchor.biome == W_snowy_taiga) {
-      if (y == height + 1) return B_snow;
+    if (y == (int)height + 1) {
+      uint16_t cover = get_ground_cover_block_at(x, z, height, anchor.biome);
+      if (cover != 0xFFFF) return cover;
+      return B_air;
+    }
+    if (y > (int)height) return B_air;
+  } else {
+    if (y > 63) {
+      if (y == 64 && (anchor.biome == W_swamp || anchor.biome == W_mangrove_swamp)) {
+        uint32_t lh = feature_coord_hash(x, z, 0x7A1Du);
+        if ((lh & 1023u) < 14u) return B_lily_pad;
+      }
+      return B_air;
+    }
+    if (y > (int)height) {
+      if (y == 63 && anchor.biome == W_snowy_plains) return B_ice;
+      if (y == (int)height + 1 && ((feature_coord_hash(x, z, 0x3B7Cu) & 255u) < 40u)) return B_seagrass;
+      return B_water;
+    }
+    if (y > (int)height - 3) {
+      return get_underwater_floor_block(x, y, z, height, anchor.biome);
     }
   }
-
-  // Mountain terrain is generated through height map - no additional cliff structures needed
-  // The mountain noise already creates natural steep slopes and peaks
 
   // Starting at 4 blocks below terrain level, generate minerals and caves
   if (y <= height - 4) {
@@ -2884,6 +3153,11 @@ uint16_t getTerrainAtFromCache (int x, int y, int z, int rx, int rz, ChunkAnchor
       return B_air;
     }
 
+    // Lightweight ravine carving aligned to 128-block cells
+    if (y >= 8 && isInRavine(x, y, z, height)) {
+      return B_air;
+    }
+
     // Generate ore clumps using 3D noise for clustered veins
     uint16_t ore = getOreAt(x, y, z, anchor.biome);
     if (ore != 0) return ore;
@@ -2894,52 +3168,28 @@ uint16_t getTerrainAtFromCache (int x, int y, int z, int rx, int rz, ChunkAnchor
       if (ms_block != 0xFFFF) return ms_block;
     }
 
+    // Small underground water/lava pockets
+    if (y >= 8 && y <= 52) {
+      uint16_t pocket = getUndergroundPocketBlockAt(x, y, z);
+      if (pocket != 0xFFFF) return pocket;
+    }
+
+    if ((anchor.biome == W_badlands || anchor.biome == W_eroded_badlands) && y >= height - 32) {
+      return getBadlandsStrataBlock(x, y, z);
+    }
+
     // For everything else, fall back to stone
     return B_stone;
   }
   // Handle the space between stone and surface
   if (y <= height) {
     if (anchor.biome == W_desert) return B_sandstone;
-    if (anchor.biome == W_swamp) return B_mud;
+    if (anchor.biome == W_swamp || anchor.biome == W_mangrove_swamp) return B_mud;
+    if (anchor.biome == W_badlands || anchor.biome == W_eroded_badlands) {
+      return y == height ? B_red_sand : getBadlandsStrataBlock(x, y, z);
+    }
     return B_dirt;
   }
-  // Below sea level - generate water with sand/gravel floor
-  if (y < 64) {
-    // Ice on top in snowy biomes
-    if (y == 63 && anchor.biome == W_snowy_plains) return B_ice;
-    
-    // Sand/gravel floor at the bottom (1-3 blocks thick)
-    if (y <= height + 2) {
-      uint8_t floor_hash = (anchor.hash >> (x + y + z)) & 255;
-      if (y == height + 1) {
-        // Top floor layer - mostly sand
-        if (floor_hash < 200) return B_sand;
-        return B_gravel;
-      } else if (y == height + 2) {
-        // Middle floor layer - mix
-        if (floor_hash < 100) return B_sand;
-        if (floor_hash < 180) return B_gravel;
-        return B_dirt;
-      } else {
-        // Bottom floor layer - mostly gravel/dirt
-        if (floor_hash < 50) return B_sand;
-        if (floor_hash < 150) return B_gravel;
-        return B_dirt;
-      }
-    } else {
-      // Water above the floor - with underwater vegetation
-      uint8_t water_depth = 63 - y;
-      uint8_t veg_hash = (anchor.hash >> (x + z)) & 255;
-      
-      // Seagrass on the sea/lake floor (first water layer above sand/gravel)
-      if (y == height + 3 && veg_hash < 40 && water_depth >= 1) {
-        return B_seagrass;
-      }
-      
-      return B_water;
-    }
-  }
-
   // Global lava level (like sea level) - fills caves and deep air pockets
   if (y <= 7) {
     // Occasional magma blocks at the bedrock floor
@@ -2951,93 +3201,10 @@ uint16_t getTerrainAtFromCache (int x, int y, int z, int rx, int rz, ChunkAnchor
   return B_air;
 }
 
-ChunkFeature getNetherFeatureFromAnchor (ChunkAnchor anchor) {
-  ChunkFeature feature;
-  uint8_t feature_position = anchor.hash % (CHUNK_SIZE * CHUNK_SIZE);
-
-  feature.x = feature_position % CHUNK_SIZE;
-  feature.z = feature_position / CHUNK_SIZE;
-  
-  uint8_t skip_feature = false;
-  // Density check: 50% chance per 8x8 minichunk
-  if ((anchor.hash & 0x01) != 0) skip_feature = true;
-  
-  // Relaxed boundary check: 2x2 trunk only needs 1 block margin to avoid cutoff
-  if (feature.x < 1 || feature.x > CHUNK_SIZE - 2) skip_feature = true;
-  if (feature.z < 1 || feature.z > CHUNK_SIZE - 2) skip_feature = true;
-
-  if (skip_feature) {
-    feature.y = 0xFF;
-    return feature;
-  }
-
-  feature.x += anchor.x * CHUNK_SIZE;
-  feature.z += anchor.z * CHUNK_SIZE;
-  
-  // Unified floor height formula
-  double fn = octave_sample(&surface_noise, (double)feature.x * 0.015, 0, (double)feature.z * 0.015);
-  int fh = 60 + (int)(fn * 35.0);
-  if (fh < 15) fh = 15;
-  
-  feature.y = fh + 1;
-  feature.variant = (anchor.hash >> (feature.x + feature.z)) & 1;
-  
-  return feature;
-}
-
-ChunkFeature getFeatureFromAnchor (ChunkAnchor anchor) {
-
-  ChunkFeature feature;
-  uint8_t feature_position = anchor.hash % (CHUNK_SIZE * CHUNK_SIZE);
-
-  feature.x = feature_position % CHUNK_SIZE;
-  feature.z = feature_position / CHUNK_SIZE;
-  uint8_t skip_feature = false;
-
-  // The following check does two things:
-  //  firstly, it ensures that trees don't cross chunk boundaries;
-  //  secondly, it reduces overall feature count. This is favorable
-  //  everywhere except for swamps, which are otherwise very boring.
-  //  Margin of 4 ensures 3-block-radius canopies (including 2x2 trees)
-  //  stay within the 8-block minichunk (positions 0-7).
-  if (anchor.biome != W_swamp) {
-    if (feature.x < 3 || feature.x > CHUNK_SIZE - 4) skip_feature = true;
-    else if (feature.z < 3 || feature.z > CHUNK_SIZE - 4) skip_feature = true;
-  }
-
-
-
-  if (skip_feature) {
-    // Skipped features are indicated by a Y coordinate of 0xFF (255)
-    feature.y = 0xFF;
-  } else {
-    feature.x += anchor.x * CHUNK_SIZE;
-    feature.z += anchor.z * CHUNK_SIZE;
-    feature.y = getHeightAtFromHash(
-      mod_abs(feature.x, CHUNK_SIZE), mod_abs(feature.z, CHUNK_SIZE),
-      anchor.x, anchor.z, anchor.hash, anchor.biome
-    ) + 1;
-    feature.variant = (anchor.hash >> (feature.x + feature.z)) & 1;
-  }
-
-  return feature;
-
-}
-
 uint16_t getTerrainAt (int x, int y, int z, ChunkAnchor anchor) {
-
   if (y > 320) return B_air;
-
-  int rx = x % CHUNK_SIZE;
-  int rz = z % CHUNK_SIZE;
-  if (rx < 0) rx += CHUNK_SIZE;
-  if (rz < 0) rz += CHUNK_SIZE;
-
-  ChunkFeature feature = getFeatureFromAnchor(anchor);
   uint8_t height = getHeightAt(x, z);
-
-  return getTerrainAtFromCache(x, y, z, rx, rz, anchor, feature, height);
-
+  return getTerrainAtFromCache(x, y, z, anchor, height);
 }
 
 // ============================================================
@@ -3434,14 +3601,6 @@ uint16_t getNetherBlockAt (int x, int y, int z) {
 
   uint8_t biome = getChunkNetherBiome(div_floor(x, 16), div_floor(z, 16));
 
-  // Get feature for this minichunk
-  ChunkAnchor a;
-  a.x = div_floor(x, 8);
-  a.z = div_floor(z, 8);
-  a.hash = getChunkHash(a.x, a.z);
-  a.biome = biome;
-  ChunkFeature feature = getNetherFeatureFromAnchor(a);
-
   double fn = octave_sample(&surface_noise, (double)x * 0.015, 0, (double)z * 0.015);
   int floor_h = 60 + (int)(fn * 35.0);
   if (floor_h < 15) floor_h = 15;
@@ -3525,33 +3684,11 @@ uint16_t getNetherBlockAt (int x, int y, int z) {
     }
   }
 
-  // Trees (Features) - 1-width trunk, tall
+  // Nether fungi (global cross-chunk feature)
   if (block == B_air && (biome == W_crimson_forest || biome == W_warped_forest)) {
-    if (feature.y != 0xFF && feature.y >= 32 && feature.y <= 120) {
-      uint16_t stem = (biome == W_crimson_forest) ? B_crimson_stem : B_warped_stem;
-      uint16_t wart = (biome == W_crimson_forest) ? B_nether_wart_block : B_warped_wart_block;
-      int trunk_h = 5 + (feature.variant * 3);
-
-      if (x == feature.x && z == feature.z) {
-        if (y >= feature.y && y < feature.y + trunk_h) block = stem;
-      }
-
-      int dx = x - feature.x;
-      int dz = z - feature.z;
-      int adx = (dx < 0) ? -dx : dx;
-      int adz = (dz < 0) ? -dz : dz;
-      int dist = adx + adz;
-      int cap_y = feature.y + trunk_h;
-      if (y >= cap_y - 2 && y <= cap_y + 1) {
-        int radius = (y == cap_y + 1) ? 1 : (y >= cap_y) ? 3 : 2;
-        if (dist <= radius) {
-          uint32_t ch = (uint32_t)(x * 7211 ^ z * 5237);
-          block = ((ch & 0x1F) == 0) ? B_shroomlight : wart;
-        }
-      }
-    }
+    uint16_t nf = get_nether_fungus_block_at(x, y, z, floor_h);
+    if (nf != 0xFFFF) block = nf;
   }
-
   // General Decorations
   if (block == B_netherrack || block == B_basalt || block == B_blackstone) {
     uint32_t h = (uint32_t)(x * 31337 + y * 13337 + z * 74747);
@@ -3732,7 +3869,8 @@ uint16_t buildEndChunkSection(int cx, int cy, int cz) {
     for (int i = 0; i < block_changes_snapshot_count; i++) {
       if (block_changes_snapshot[i].block == 0xFF) continue;
       if (is_stair_block(block_changes_snapshot[i].block) || is_oriented_block(block_changes_snapshot[i].block)) {
-        if (block_changes_snapshot[i].block == B_chest || block_changes_snapshot[i].block == B_barrel) i += 14;
+        if (block_changes_snapshot[i].block == B_chest) i += 15;
+        else if (block_changes_snapshot[i].block == B_barrel) i += 14;
         else if (is_stair_block(block_changes_snapshot[i].block) || block_changes_snapshot[i].block == B_furnace || block_changes_snapshot[i].block == B_ender_chest) i += 1;
         continue;
       }
@@ -3756,21 +3894,39 @@ uint16_t buildEndChunkSection(int cx, int cy, int cz) {
 uint16_t getRawBlockAt2 (int x, int y, int z, uint8_t dimension) {
   uint16_t block_change = getBlockChange(x, y, z, dimension);
   if (block_change != 0xFF) return block_change;
+
+  uint32_t bh = (uint32_t)x * 73856093u ^ (uint32_t)(uint16_t)y * 19349663u ^
+                (uint32_t)z * 83492791u ^ (uint32_t)dimension * 2654435761u;
+  uint32_t cache_idx = (bh ^ (bh >> 16)) & TERRAIN_BLOCK_CACHE_MASK;
+  TerrainBlockCacheEntry *cached = &terrain_block_cache[cache_idx];
+  if (cached->valid && cached->x == x && cached->y == y &&
+      cached->z == z && cached->dimension == dimension) {
+    return cached->block;
+  }
+
+  uint16_t block;
   if (dimension == DIMENSION_NETHER) {
-    return getNetherBlockAt(x, y, z);
+    block = getNetherBlockAt(x, y, z);
+  } else if (dimension == DIMENSION_END) {
+    block = getEndBlockAt(x, y, z);
+  } else {
+    short anchor_x = div_floor(x, CHUNK_SIZE);
+    short anchor_z = div_floor(z, CHUNK_SIZE);
+    ChunkAnchor anchor = {
+      .x = anchor_x,
+      .z = anchor_z,
+      .hash = getChunkHash(anchor_x, anchor_z),
+      .biome = getChunkBiome((short)div_floor(x, 16), (short)div_floor(z, 16))
+    };
+    block = getTerrainAt(x, y, z, anchor);
   }
-  if (dimension == DIMENSION_END) {
-    return getEndBlockAt(x, y, z);
-  }
-  short anchor_x = div_floor(x, CHUNK_SIZE);
-  short anchor_z = div_floor(z, CHUNK_SIZE);
-  ChunkAnchor anchor = {
-    .x = anchor_x,
-    .z = anchor_z,
-    .hash = getChunkHash(anchor_x, anchor_z),
-    .biome = getChunkBiome(anchor_x, anchor_z)
-  };
-  return getTerrainAt(x, y, z, anchor);
+  cached->x = x;
+  cached->y = (int16_t)y;
+  cached->z = (short)z;
+  cached->block = block;
+  cached->dimension = dimension;
+  cached->valid = 1;
+  return block;
 }
 
 uint16_t getBlockAt2 (int x, int y, int z, uint8_t dimension) {
@@ -3785,7 +3941,6 @@ uint16_t getBlockAt (int x, int y, int z) {
 
 WORLDGEN_THREAD_LOCAL uint16_t chunk_section[4096];
 static WORLDGEN_THREAD_LOCAL ChunkAnchor chunk_anchors[(16 / CHUNK_SIZE + 1) * (16 / CHUNK_SIZE + 1)];
-static WORLDGEN_THREAD_LOCAL ChunkFeature chunk_features[256 / (CHUNK_SIZE * CHUNK_SIZE)];
 static WORLDGEN_THREAD_LOCAL uint8_t chunk_section_height[16][16];
 
 uint8_t getChunkNetherBiome(short x, short z) {
@@ -3829,24 +3984,10 @@ uint16_t buildNetherChunkSection(int cx, int cy, int cz) {
     short anchor_z = (short)div_floor(cz, 16);
     uint8_t biome = getChunkNetherBiome(anchor_x, anchor_z);
 
-    // Precompute 4 minichunk features
-    ChunkFeature features[4];
-    for (int i = 0; i < 4; i++) {
-        ChunkAnchor a;
-        a.x = anchor_x * 2 + (i & 1);
-        a.z = anchor_z * 2 + (i >> 1);
-        a.hash = getChunkHash(a.x, a.z);
-        a.biome = biome;
-        features[i] = getNetherFeatureFromAnchor(a);
-    }
-
     for (int dz = 0; dz < 16; dz++) {
         int z = cz + dz;
-        int rz_idx = (dz / 8) * 2;
         for (int dx = 0; dx < 16; dx++) {
             int x = cx + dx;
-            int feature_idx = rz_idx + (dx / 8);
-            ChunkFeature feature = features[feature_idx];
 
             // Sample column-based noise
             double floor_n = octave_sample(&surface_noise, x * 0.015, 0, z * 0.015);
@@ -3942,35 +4083,11 @@ uint16_t buildNetherChunkSection(int cx, int cy, int cz) {
                     }
                 }
 
-                // Trees (Features) - 1-width trunk, tall
+                // Nether fungi (global cross-chunk feature)
                 if (block == B_air && (biome == W_crimson_forest || biome == W_warped_forest)) {
-                    if (feature.y != 0xFF && feature.y >= 32 && feature.y <= 120) {
-                        uint16_t stem = (biome == W_crimson_forest) ? B_crimson_stem : B_warped_stem;
-                        uint16_t wart = (biome == W_crimson_forest) ? B_nether_wart_block : B_warped_wart_block;
-                        int trunk_h = 5 + (feature.variant * 3);
-                        
-                        // 1x1 Trunk
-                        if (x == feature.x && z == feature.z) {
-                            if (y >= feature.y && y < feature.y + trunk_h) block = stem;
-                        }
-                        
-                        // Organic Cap
-                        int dx = x - feature.x;
-                        int dz = z - feature.z;
-                        int adx = (dx < 0) ? -dx : dx;
-                        int adz = (dz < 0) ? -dz : dz;
-                        int dist = adx + adz;
-                        int cap_y = feature.y + trunk_h;
-                        if (y >= cap_y - 2 && y <= cap_y + 1) {
-                            int radius = (y == cap_y + 1) ? 1 : (y >= cap_y) ? 3 : 2;
-                            if (dist <= radius) {
-                                uint32_t ch = (uint32_t)(x * 7211 ^ z * 5237);
-                                block = ((ch & 0x1F) == 0) ? B_shroomlight : wart;
-                            }
-                        }
-                    }
+                  uint16_t nf = get_nether_fungus_block_at(x, y, z, floor_h);
+                  if (nf != 0xFFFF) block = nf;
                 }
-
                 // General Decorations
                 if (block == B_netherrack || block == B_basalt || block == B_blackstone) {
                     uint32_t h = (uint32_t)(x * 31337 + y * 13337 + z * 74747);
@@ -4056,7 +4173,7 @@ uint16_t buildNetherChunkSection(int cx, int cy, int cz) {
         for (int i = 0; i < block_changes_snapshot_count; i ++) {
             if (block_changes_snapshot[i].block == 0xFF) continue;
             if (is_stair_block(block_changes_snapshot[i].block) || is_oriented_block(block_changes_snapshot[i].block)) {
-                if (block_changes_snapshot[i].block == B_chest) i += 14;
+                if (block_changes_snapshot[i].block == B_chest) i += 15;
                 else if (is_stair_block(block_changes_snapshot[i].block) || block_changes_snapshot[i].block == B_furnace) i += 1;
                 continue;
             }
@@ -4086,8 +4203,10 @@ uint16_t buildChunkSection (int cx, int cy, int cz, uint8_t dimension) {
   if (dimension == DIMENSION_END) {
     return buildEndChunkSection(cx, cy, cz);
   }
-  // Precompute hashes, anchors and features for each relevant minichunk
-  int anchor_index = 0, feature_index = 0;
+  ensure_tree_grid_for_chunk(div_floor(cx, 16), div_floor(cz, 16));
+  tree_grid_active = 1;
+  // Precompute hashes and anchors for each relevant minichunk
+  int anchor_index = 0;
   for (int i = cz; i < cz + 16 + CHUNK_SIZE; i += CHUNK_SIZE) {
     for (int j = cx; j < cx + 16 + CHUNK_SIZE; j += CHUNK_SIZE) {
 
@@ -4096,13 +4215,7 @@ uint16_t buildChunkSection (int cx, int cy, int cz, uint8_t dimension) {
       anchor->x = div_floor(j, CHUNK_SIZE);
       anchor->z = div_floor(i, CHUNK_SIZE);
       anchor->hash = getChunkHash(anchor->x, anchor->z);
-      anchor->biome = getChunkBiome(anchor->x, anchor->z);
-
-      // Compute chunk features for the minichunks within this section
-      if (i != cz + 16 && j != cx + 16) {
-        chunk_features[feature_index] = getFeatureFromAnchor(*anchor);
-        feature_index ++;
-      }
+      anchor->biome = getChunkBiome((short)div_floor(j, 16), (short)div_floor(i, 16));
 
       anchor_index ++;
     }
@@ -4134,8 +4247,6 @@ uint16_t buildChunkSection (int cx, int cy, int cz, uint8_t dimension) {
       int z = cz + dz;
       int dz_shift = dz << 4;
       // CHUNK_SIZE=8: /8 = >>3, %8 = &7
-      int rz_mod = dz & 7;
-      int rz_idx = (dz >> 3) * 2;
       int anchor_base = (dz >> 3) * 3;
 
       for (int dx = 0; dx < 16; dx++) {
@@ -4143,20 +4254,18 @@ uint16_t buildChunkSection (int cx, int cy, int cz, uint8_t dimension) {
         int address = dx + dz_shift + dy_shift;
         int index = (address & ~7) | (7 - (address & 7));
 
-        int feature_idx = (dx >> 3) + rz_idx;
         int anchor_idx = (dx >> 3) + anchor_base;
 
         chunk_section[index] = getTerrainAtFromCache(
           cx + dx, y, z,
-          dx & 7, rz_mod,
           chunk_anchors[anchor_idx],
-          chunk_features[feature_idx],
           chunk_section_height[dx][dz]
         );
       }
     }
   }
 
+  tree_grid_active = 0;
   // Skip the expensive block-change overlay scan when this chunk has no
   // player-made edits recorded.
   if (!isChunkModified(div_floor(cx, 16), div_floor(cz, 16))) {
@@ -4178,7 +4287,8 @@ uint16_t buildChunkSection (int cx, int cy, int cz, uint8_t dimension) {
     if (block_changes_snapshot[i].block == 0xFF) continue;
     // Skip special blocks — they use block updates, not chunk data
     if (is_stair_block(block_changes_snapshot[i].block) || is_oriented_block(block_changes_snapshot[i].block) || is_fence_block(block_changes_snapshot[i].block) || is_horizontal_facing_block(block_changes_snapshot[i].block) || is_bed_block(block_changes_snapshot[i].block) || block_changes_snapshot[i].block == B_lantern) {
-      if (block_changes_snapshot[i].block == B_chest || block_changes_snapshot[i].block == B_barrel) i += 14;
+      if (block_changes_snapshot[i].block == B_chest) i += 15;
+      else if (block_changes_snapshot[i].block == B_barrel) i += 14;
       else if (is_stair_block(block_changes_snapshot[i].block) || block_changes_snapshot[i].block == B_furnace || block_changes_snapshot[i].block == B_ender_chest || is_fence_block(block_changes_snapshot[i].block) || is_horizontal_facing_block(block_changes_snapshot[i].block) || block_changes_snapshot[i].block == B_lantern) i += 1;
       continue;
     }

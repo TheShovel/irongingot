@@ -176,7 +176,7 @@ synchronous on streamer"]
 4. **`cs_*()` handlers** (client-to-server) process the packet, modify game state
 5. **`sc_*()` calls** enqueue response packets onto the client's async send queue
 6. **Async sender workers** drain the per-client queues and call `send_all()`
-7. **Game tick** runs at `config.tick_interval` - player state, weather, fluids, wheat, mob AI, projectiles, item/XP entities, mob spawning
+7. **Game tick** runs at fixed 20 TPS (`TIME_BETWEEN_TICKS = 50000us`; `tick_interval` is kept for compatibility) - player state, weather, fluids, wheat, mob AI, projectiles, item/XP entities, mob spawning
 8. **Chunk streamer** (`streamChunksForPlayer()`) runs in a **dedicated thread** (20ms cycle), checking which chunks players need and generating them synchronously on cache miss
 
 ---
@@ -188,8 +188,8 @@ synchronous on streamer"]
 | **Main** | 1 | nonblocking accept/read, packet dispatch, game tick scheduling |
 | **Global thread pool** | 1 to `config.max_thread_pool` | Parallel per-player tick state tasks; packet sends still happen after the parallel phase |
 | **Chunk streamer** | 1 | `streamChunksForPlayer()` in 20ms cycle, synchronous chunk gen |
-| **Chunk gen workers** | up to 6 | Background pre-generation from request queue |
-| **Async senders** | `MAX_PLAYERS` worker slots | Drain per-client send queues → `send_all()` |
+| **Chunk gen workers** | 1-6 (scaled to CPU count, max 8 slots) | Background pre-generation from request queue |
+| **Async senders** | Lazy, one per occupied client slot | Drain per-client send queues → `send_all()` |
 
 ### Design Principle
 
@@ -280,7 +280,7 @@ flowchart TD
 2. Apply biome palette (cubiomes)
 3. Carve caves (4×4×4 density grid)
 4. Place ores (4×4×4 density grid + Y-level + biome)
-5. Place structures (villages, dungeons, mineshafts, strongholds, nether fortresses)
+5. Place structures (villages, dungeons, mineshafts, strongholds, nether fortresses), then terrain features (biome trees/vegetation, badlands strata, cold patches, boulders, ravines, underground pockets)
 6. Fill block sections (20 sections × 4096 blocks each = 81920 blocks per chunk)
 7. Register naturally-spawned wheat in the special blocks hash table for growth ticking
 8. Store in LRU cache
@@ -294,6 +294,12 @@ The chunk gen workers opportunistically pre-generate chunks (when the request qu
 - Structure cell caches per-section in TLS → 1 `splitmix64` call instead of 4096
 - Y-range guards skip function calls when above/below structure height ranges
 - Biome height/scale use lookup tables instead of if-else chains
+- Shared 512-entry 4-way set-associative height-grid cache (32×32 per superchunk) backed by TLS `height_cache`; shared 4096-entry biome cache; TLS 1024-entry `terrain_block_cache` in `getRawBlockAt2` (block changes still checked first)
+- Mob spawning caps effective spawn range to `view_distance * 16`, throttles fish/village-villager scans to 5s, and skips AI for mobs outside loaded radius
+- Main loop waits with `poll()` between packets/ticks instead of 1ms `usleep` polling (~0.07% idle CPU vs ~3.9%)
+- Chunk streamer slows to 60ms cycles when all visible chunks are loaded and no work is pending
+- Cross-chunk features: 4-way TLS tree/fungus cell caches, 6×6 per-chunk grid preloaded during section generation, root bbox/vertical rejection before shape evaluation; runtime terrain lookups share the same deterministic feature functions
+- Network: relative entity move packets (0x2E/0x2F/0x31), scene tracking ranges with absolute resync, head-rotation dedupe, sound distance culling, and relative player movement broadcasts
 
 ---
 
@@ -303,16 +309,16 @@ The chunk gen workers opportunistically pre-generate chunks (when the request qu
 
 ### Tick Sequence
 
-1. **World time + player state** — Advance daylight, update per-player loading/eating/air/damage/regen state, using the global thread pool when available; packet emission happens afterward on the main thread.
+1. **World time + player state** — Advance daylight and update per-player loading/eating/air state in the parallel phase. Environmental damage (lava, fire, cactus, drowning, starvation) and natural regen are applied afterward on the main thread in `sendPlayerUpdatePackets()` via `hurtEntity()` so armor, death drops, and packets stay consistent.
 2. **Weather** — Update rain/thunder timers every 40 ticks and broadcast weather changes.
 3. **Portal/bow handling** — Process portal travel and delayed bow release detection.
 4. **Fluid Queue** — Process deferred water/lava flow updates (lock-free ring buffer).
 5. **Inventory sync + world save check** — Periodically sync player inventory/attributes and call `writeDataToDiskOnInterval()`.
 6. **Wheat growth** — Random growth tick over `wheat_coords[]`, with a fallback scan for untracked wheat.
 7. **Mob AI** — Build the mob spatial grid, move mobs, update anger timers, sounds, random look-around. Villagers >256 blocks away skip AI.
-8. **Projectiles** — Update arrow/ender pearl positions, collisions, damage, pickup/despawn.
-9. **XP orbs + item entities** — Move/pick up XP orbs and item drops; despawn old entities.
-10. **Mob spawning** — Spawn mobs around players at `config.mob_spawn_interval` if enabled.
+8. **Projectiles** — Update arrow, ender pearl, snowball, egg, fireball, small fireball, shulker bullet, wind charge, and primed TNT (fuse/gravity/explosion/chain) positions, collisions, damage, pickup/despawn.
+9. **XP orbs + item entities** — Move/pick up XP orbs and item drops (with water buoyancy + periodic position sync); despawn old entities.
+10. **Mob spawning** — Spawn mobs around players at `config.mob_spawn_interval` if enabled. Passive and hostile mobs use separate caps; Nether/End pools include Blaze/Ghast/Magma Cube/Wither Skeleton/Shulker.
 
 ### Wheat Growth
 
@@ -324,7 +330,7 @@ Wheat uses a dedicated tracking list (`wheat_coords[]` / `wheat_count` in `speci
 
 ### Block IDs
 
-~337 block types as `uint16_t` IDs defined as `B_*` macros in `registries.h` (generated). Examples: `B_stone = 127`, `B_grass_block = 134`, `B_dirt = 135`.
+493 block types as `uint16_t` IDs defined as `B_*` macros in `registries.h` (generated). IDs 0–338 are the original palette; 339–492 were appended for all creative/craftable block items (colored wool/carpets/terracotta, signs, buttons, pressure plates, fence gates, walls, more stairs/slabs/doors, functional/redstone blocks) without shifting existing IDs. The 9-bit raw block field supports up to 511 palette entries, so keep additions within that limit. Examples: `B_stone = 136`, `B_grass_block = 143`, `B_dirt = 144`, `B_emerald_block = 337`, `B_tnt = 338`. `redstone_wire` shares the `redstone` item via a palette item override.
 
 ### Interactive Blocks
 
@@ -336,21 +342,21 @@ Blocks with state (doors, trapdoors, stairs, chests, furnaces, barrels, beds, en
 
 | Block Type | Bits | Meaning |
 |-----------|------|---------|
-| Doors | bit0=open, bit1=hinge, bits2-3=direction | |
-| Trapdoors | bit0=open, bit1=half, bits2-3=direction | |
-| Stairs | bits0-1=half, bits2-3=direction, bits4-6=shape | |
-| Slabs | bits0-1=type | (generated-template packing only) |
-| Furnaces | bits0-1=direction, bit2=lit | |
-| Chests | bits0-1=direction | |
-| Ender chests | bits0-1=direction, bit2=waterlogged | |
-| Barrels | bits0-2=direction, bit3=open | |
-| Fences/glass panes | bits0-3=N/E/S/W connections | |
-| Beds | bits0-1=direction, bit2=head, bit3=occupied | |
-| Horizontal-facing | bits0-1=direction (north/south/west/east) | |
+| Doors | bit0=open, bit1=hinge, bits2-3=direction |
+| Trapdoors | bit0=open, bit1=half, bits2-3=direction |
+| Stairs | bits0-1=half, bits2-3=direction, bits4-6=shape |
+| Slabs | bits0-1=type (generated-template packing only) |
+| Furnaces | bits0-1=direction, bit2=lit |
+| Chests | bits0-1=direction |
+| Ender chests | bits0-1=direction, bit2=waterlogged |
+| Barrels | bits0-2=direction, bit3=open |
+| Fences/glass panes | bits0-3=N/E/S/W connections |
+| Beds | bits0-1=direction, bit2=head, bit3=occupied |
+| Horizontal-facing | bits0-1=direction (north/south/west/east) |
 
 ### Block Changes (Player Edits)
 
-Player block edits are recorded in `block_changes[]` (array of `BlockChange` structs with x, y, z, block ID, dimension). Dynamic allocation requires the compile-time `#ifdef INFINITE_BLOCK_CHANGES`; with it, the runtime `infinite_block_changes` config flag controls whether the array grows on demand (true) or uses a fixed capacity (false). Without the define, a static `BlockChange block_changes[MAX_BLOCK_CHANGES]` is used. Edits are persisted through `world.json` when world saving is enabled and replayed on load.
+Player block edits are recorded in `block_changes[]` (array of `BlockChange` structs with x, y, z, block ID, dimension). Chest blocks consume 16 entries (block + 15 extra: 27x5-byte inventory storage + direction at +15); barrels consume 15 (block + 14 storage). Dynamic allocation requires the compile-time `#ifdef INFINITE_BLOCK_CHANGES`; with it, the runtime `infinite_block_changes` config flag controls whether the array grows on demand (true) or uses a fixed capacity (false). Without the define, a static `BlockChange block_changes[MAX_BLOCK_CHANGES]` is used. Edits are persisted through `world.json` when world saving is enabled and replayed on load.
 
 ---
 
@@ -380,7 +386,7 @@ Slot translation between server and client uses `serverSlotToClientSlot()` / `cl
 
 ### Items
 
-Items are stored as `uint16_t` item IDs with parallel count arrays and damage arrays. Enchantments and other item components are not persisted.
+Items are stored as `uint16_t` item IDs with parallel count, damage, and UID arrays; chest/ender-chest storage packs damage per slot. Mode-0 clicks are handled authoritatively on the server for windows 0, 2, and 12 so stack damage/UIDs are preserved across swaps, merges, and chest moves. Enchantments and other item components are not persisted.
 
 Creative mode inventory uses a pre-built item list in `creative_mode.c`, which constructs the creative inventory tab window with all available blocks/items.
 
@@ -412,10 +418,11 @@ Biome assignment uses [cubiomes](https://github.com/Cubitect/cubiomes) (git subm
 |-----------|------|---------|
 | Villages | `worldgen.c` | 5 styles × 13 professions, NBT templates rotated toward center |
 | Dungeons | `worldgen.c` | Mossy+cobble, chests, spawners |
-| Mineshafts | `worldgen.c` | Oak planks, rails, cobwebs |
+| Mineshafts | `worldgen.c` | Global 64-cell corridors + perpendicular cross passages spanning chunks; planks, fence supports, torches, cobwebs |
 | Strongholds | `worldgen.c` | Silverfish, portal room |
 | Nether fortresses | `worldgen.c` | Nether brick, blaze spawners |
-| Trees | `structures.c` | 8 species (oak, birch, spruce, jungle, acacia, dark oak, azalea, cherry) |
+| Trees | `worldgen.c` | Biome-specific oak/birch/spruce/dark oak/jungle/acacia/cherry/swamp trees; bounded canopy helpers |
+| Terrain set-pieces | `worldgen.c` | Global 4×4 tree/feature cells (cross-chunk trunks/canopies, cacti/dead bushes, ice spikes, nether fungi), badlands terracotta strata, cold snow/ice patches, 64-cell surface boulders, 128-cell ravines, 96-cell underground water/lava pockets |
 
 ### Village House Placement
 
@@ -439,8 +446,8 @@ See [LLM_REPO_DOCS.md](./LLM_REPO_DOCS.md#world-gen) for detailed worldgen bench
 
 | Target | Compiler | Libraries | Output |
 |--------|----------|-----------|--------|
-| Linux glibc | `gcc` | System zlib + libcurl (opt) | Dynamically linked (~30MB RAM) |
-| Linux musl | `musl-gcc` | Bundled zlib | Statically linked (~7MB RAM) |
+| Linux glibc | `gcc` | System zlib + libcurl (opt) | Dynamically linked (~6MB active PSS, ~13MB RSS) |
+| Linux musl | `musl-gcc` | Bundled zlib | Statically linked (~1MB idle / ~4MB active RSS) |
 | Linux ARM64 musl | `zig cc` | Bundled zlib | Cross-compiled static (~7MB RAM) |
 | Windows | `x86_64-w64-mingw32-gcc` | Bundled zlib + ws2_32 | Cross-compiled (~30MB RAM) |
 
@@ -494,7 +501,7 @@ Parsed by `config.c` into the global `ServerConfig config` struct. INI-style for
 | Game (cont.) | `world_seed`, `rng_seed` (in Game section in server.conf/config.h) |
 | Performance | `chunk_cache_size`, `max_block_changes`, `infinite_block_changes`, `tick_interval`, `disk_sync_interval` |
 | Performance (code only) | `max_packet_len`, `send_queue_limit`, `chunk_queue_limit`, `max_thread_pool` (defaults in config.c, not in distributed server.conf) |
-| Features | `sync_world_to_disk`, `sync_blocks_on_interval`, `send_brand`, `broadcast_all_movement`, `scale_movement_updates`, `do_fluid_flow`, `allow_chests`, `allow_doors`, `enable_flight`, `enable_pickup_animation`, `enable_cactus_damage`, `enable_commands`, `fetch_skins_from_mojang`, `safe_area_radius` |
+| Features | `sync_world_to_disk`, `sync_blocks_on_interval`, `send_brand`, `broadcast_all_movement`, `scale_movement_updates`, `do_fluid_flow`, `allow_chests`, `allow_doors`, `enable_flight`, `enable_pickup_animation`, `enable_cactus_damage`, `enable_commands`, `fetch_skins_from_mojang`, `safe_area_radius`, `whitelist_enabled`, `whitelist_file` |
 | Game Rules | `keep_inventory`, `do_immediate_respawn`, `natural_regeneration`, `do_daylight_cycle`, `do_weather_cycle` |
 | Debug | `log_unknown_packets`, `log_length_discrepancy`, `log_chunk_generation`, `enable_beef_dumps` |
 | Server Info | `motd`, `brand` |
@@ -522,8 +529,9 @@ Main thread:
   ✓ outbound packet emission after parallel player updates
 
 Global thread pool:
-  ✓ per-player tick state updates only
-  ✓ must not send packets directly
+  ✓ per-player tick state updates only (timers/air/eating)
+  ✓ must not send packets directly or call hurtEntity()
+  ✓ environmental damage/regen runs on the main thread in sendPlayerUpdatePackets()
 
 Chunk streamer thread:
   ✓ Reads LRU cache (mutex-protected)
@@ -567,13 +575,14 @@ Chunk gen workers:
 
 ### Adding a New Mob
 
-1. Add mob type enum to existing mob type list in `globals.h`
-2. Add AI behavior in `procedures.c:handleMobAI()`:
-   - `switch(mob->type)` - movement, targeting, attacks, sounds
-3. Add spawning logic in `procedures.c:spawnMobs()`
+1. Add mob type enum in `globals.h` (entity type ID for protocol 772)
+2. Add AI behavior in `procedures.c` (mob loop branches, collision height, drops/XP, sounds)
+3. Add spawning logic in `procedures.c:spawnMobsAroundPlayer()` (and Nether/End pools)
 4. Add metadata/attributes in `packets.c` (`sc_spawnEntity()`, `sc_entityMetadata()`)
 5. Add persistence in `serialize.c` (save/load)
-6. Add equipment/loot drops in combat handling
+6. Add equipment/loot drops in combat handling, XP switch, sounds, and spawn egg mapping/health (`getSpawnEggMobType`/`getSpawnEggMobHealth`)
+7. Add item entries (spawn egg/drops) to the creative list in `creative_mode.c`
+8. Add projectile types in `ProjectileData` handling if needed (`spawnMobProjectile`, projectile tick, `E_*` entity IDs)
 
 ### Adding a New Packet Handler
 
@@ -598,8 +607,9 @@ Chunk gen workers:
 ### Adding a New Command
 
 1. Add command handler in `packets.c` (in the Chat Command/Message handler)
-2. Parse command name and arguments from the chat message
-3. Execute logic and send response via `sc_systemChat()`
+2. Parse command name and arguments from the chat message (`/` commands arrive on Chat Command 0x06 as command text without leading slash; server prepends `!`)
+3. Add the literal name to `sc_declareCommands()` in `packets.c` so the vanilla client command tree accepts it
+4. Execute logic and send response via `sc_systemChat()`
 
 ---
 
@@ -650,8 +660,10 @@ node build_registries.js          # Generates include/registries.h + src/registr
 
 `build_registries.js` reads the vanilla registry dumps and produces:
 - Block/item/entity ID definitions
-- Block state palette tables
-- Creative inventory item list
+- Block state palette tables (stairs/slabs/doors/trapdoors/fences/horizontal facing are generated automatically from `blocks.json`; add new blocks to the matching `is_*_block` helper in `special_block.c`)
+- Performance: never call `getBiomeAtBlockCoords`/`mapApproxHeight` in per-tick hot paths; use `getCachedChunkBiome(div_floor(x, CHUNK_SIZE), div_floor(z, CHUNK_SIZE))` (biome for the terrain anchor). Biome and 32×32 superchunk height caches are per-thread for lock-free hot lookups with a shared cross-thread cache checked only on a per-thread miss, so the main thread reuses chunk-generation work without running cubiomes or rebuilding 37×37 heights every spawn cycle. Uncached biome/height lookups in the spawn loop previously caused ~100–240ms latency spikes.
+
+The creative inventory item list is hand-maintained in `src/creative_mode.c` (add new blocks/items there).
 
 ### Village Template Generation
 

@@ -62,6 +62,7 @@ struct OutPacket {
 };
 
 static pthread_t sender_threads[MAX_PLAYERS];
+static uint8_t sender_thread_started[MAX_PLAYERS] = {0};
 static uint8_t sender_workers_running = 0;
 static THREAD_LOCAL int current_packet_id = -1;
 static THREAD_LOCAL size_t packet_buffer_capacity = 0;
@@ -805,23 +806,16 @@ send_uncompressed:
 void init_packet_sender_workers (void) {
   if (sender_workers_running) return;
   sender_workers_running = 1;
-  for (intptr_t i = 0; i < MAX_PLAYERS; i++) {
-    // Small delay between thread creations to avoid overwhelming kernel.
-    usleep(1000);
-    int ret = create_server_thread(&sender_threads[i], packet_sender_worker, (void *)i);
-    if (ret != 0) {
-      char message[192];
-      snprintf(message, sizeof(message), "ERROR: Failed to start packet sender thread %ld: %s", (long)i, strerror(ret));
-      sender_workers_running = 0;
-      for (intptr_t j = 0; j < i; j++) {
-        pthread_mutex_lock(&client_states[j].send_mutex);
-        pthread_cond_broadcast(&client_states[j].send_cond);
-        pthread_mutex_unlock(&client_states[j].send_mutex);
-        pthread_join(sender_threads[j], NULL);
-      }
-      terminal_ui_shutdown(message);
-      exit(1);
-    }
+}
+
+void ensure_packet_sender_worker (int idx) {
+  if (idx < 0 || idx >= MAX_PLAYERS) return;
+  if (!sender_workers_running || sender_thread_started[idx]) return;
+  int ret = create_server_thread(&sender_threads[idx], packet_sender_worker, (void *)(intptr_t)idx);
+  if (ret == 0) {
+    sender_thread_started[idx] = 1;
+  } else {
+    terminal_ui_log("ERROR: Failed to start packet sender thread %d: %s", idx, strerror(ret));
   }
 }
 
@@ -845,7 +839,9 @@ void shutdown_packet_sender_workers (void) {
     pthread_mutex_unlock(&client_states[i].send_mutex);
   }
   for (int i = 0; i < MAX_PLAYERS; i++) {
+    if (!sender_thread_started[i]) continue;
     pthread_join(sender_threads[i], NULL);
+    sender_thread_started[i] = 0;
   }
 }
 

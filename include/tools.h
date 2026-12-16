@@ -22,6 +22,7 @@ int endPacket (int client_fd);
 void sendPreformattedPackets (int client_fd, uint8_t *data, size_t len);
 void init_packet_sender_workers (void);
 void shutdown_packet_sender_workers (void);
+void ensure_packet_sender_worker (int idx);
 void clear_client_send_queue (int client_fd);
 size_t get_client_send_queue_bytes (int client_fd);
 void set_queue_limits(size_t send_limit, size_t chunk_limit);

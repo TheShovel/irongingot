@@ -96,6 +96,41 @@
 #define S_PIGLIN_HURT 1149
 #define S_PIGLIN_ADMIRE 1143
 
+#define S_BLAZE_AMBIENT 162
+#define S_BLAZE_HURT 165
+#define S_BLAZE_SHOOT 166
+#define S_GHAST_AMBIENT 621
+#define S_GHAST_HURT 623
+#define S_GHAST_SCREAM 624
+#define S_GHAST_SHOOT 625
+#define S_MAGMA_CUBE_HURT 866
+#define S_MAGMA_CUBE_JUMP 868
+#define S_MAGMA_CUBE_SQUISH 869
+#define S_SHULKER_AMBIENT 1306
+#define S_SHULKER_HURT 1313
+#define S_SHULKER_SHOOT 1316
+#define S_SHULKER_TELEPORT 1317
+#define S_WITHER_SKELETON_AMBIENT 1624
+#define S_WITHER_SKELETON_HURT 1626
+#define S_BOGGED_AMBIENT 169
+#define S_BOGGED_HURT 171
+#define S_BREEZE_HURT 196
+#define S_BREEZE_SHOOT 191
+#define S_DROWNED_AMBIENT 478
+#define S_DROWNED_HURT 482
+#define S_HUSK_AMBIENT 783
+#define S_HUSK_HURT 786
+#define S_RABBIT_AMBIENT 1212
+#define S_RABBIT_HURT 1215
+#define S_FOX_AMBIENT 565
+#define S_FOX_HURT 569
+#define S_WOLF_AMBIENT 1635
+#define S_WOLF_HURT 1638
+#define S_WARDEN_AMBIENT 1576
+#define S_WARDEN_HURT 1583
+#define S_ZOMBIE_VILLAGER_AMBIENT 1718
+#define S_ZOMBIE_VILLAGER_HURT 1722
+
 #define S_ZOMBIFIED_PIGLIN_AMBIENT 1713
 #define S_ZOMBIFIED_PIGLIN_ANGRY 1714
 #define S_ZOMBIFIED_PIGLIN_HURT 1716
@@ -314,6 +349,24 @@
 #define E_PIGLIN 96
 #define E_ZOMBIE 145
 #define E_ENDERMAN 39
+#define E_BLAZE 14
+#define E_GHAST 55
+#define E_MAGMA_CUBE 78
+#define E_SHULKER 107
+#define E_WITHER_SKELETON 141
+#define E_BOGGED 16
+#define E_BREEZE 17
+#define E_DROWNED 36
+#define E_HUSK 65
+#define E_RABBIT 103
+#define E_FOX 52
+#define E_WOLF 143
+#define E_WARDEN 137
+#define E_ZOMBIE_VILLAGER 147
+#define E_WIND_CHARGE 138
+#define E_FIREBALL 50
+#define E_SMALL_FIREBALL 113
+#define E_SHULKER_BULLET 108
 // Fish entity IDs for protocol 772 (1.21.8)
 #define E_COD 26
 #define E_SALMON 105
@@ -393,6 +446,7 @@ typedef struct {
   short z;
   uint16_t fluid;
   uint16_t block;
+  uint8_t dimension;
 } FluidUpdateEntry;
 
 extern FluidUpdateEntry fluid_queue[FLUID_QUEUE_SIZE];
@@ -543,6 +597,7 @@ typedef struct {
   uint8_t look_timer;  // Ticks remaining in random look-around (0 = not looking)
   uint8_t look_yaw;    // Head yaw during random look-around
   int8_t  look_pitch;  // Head pitch during random look-around
+  uint16_t air;        // Remaining air ticks while submerged (300 = full)
 } MobData;
 
 // Experience Orb data structure
@@ -578,6 +633,7 @@ typedef struct {
   uint16_t damage;
   uint64_t uid;
   uint8_t dimension;
+  uint8_t in_water;
   uint32_t age;
 } ItemEntityData;
 
@@ -630,6 +686,9 @@ extern ItemEntityData item_entity_data[MAX_ITEM_ENTITIES];
 // Projectile entity type identifiers for protocol 772 (1.21.8)
 #define E_ARROW 6
 #define E_ENDER_PEARL 42
+#define E_SNOWBALL 115
+#define E_EGG 37
+#define E_TNT 127
 
 #define MAX_PROJECTILES 16
 
@@ -643,6 +702,7 @@ typedef struct {
   uint64_t spawn_tick;
   uint8_t damage;
   uint8_t stuck;
+  uint16_t fuse;
   uint8_t uuid[16];
 } ProjectileData;
 
@@ -655,5 +715,11 @@ void shutdown_global_thread_pool(void);
 
 // Verbose debug logging (set via --verbose / -v command-line flag)
 extern int verbose_mode;
+
+// Whitelist
+#define MAX_WHITELIST_ENTRIES 256
+#define WHITELIST_NAME_LEN 17
+extern char whitelist_names[MAX_WHITELIST_ENTRIES][WHITELIST_NAME_LEN];
+extern int whitelist_count;
 
 #endif
