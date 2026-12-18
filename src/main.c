@@ -1012,7 +1012,7 @@ int main (int argc, char **argv) {
   #else
     terminal_ui_log("Block changes: fixed (%d)", MAX_BLOCK_CHANGES);
   #endif
-  // Initialize all block change entries as unallocated (0xFF = empty)
+  // Initialize all block change entries as unallocated
   for (int i = 0; i < (
     #ifdef INFINITE_BLOCK_CHANGES
       block_changes_capacity
@@ -1020,7 +1020,7 @@ int main (int argc, char **argv) {
       MAX_BLOCK_CHANGES
     #endif
   ); i ++) {
-    block_changes[i].block = 0xFF;
+    block_changes[i].block = BLOCK_CHANGE_EMPTY;
   }
 
   // Start the disk/flash serializer (if applicable)
@@ -1296,12 +1296,8 @@ int main (int argc, char **argv) {
             MAX_BLOCK_CHANGES
           #endif
         ); i ++) {
-          if (block_changes[i].block == 0xFF) continue;
-          if (block_changes[i].block == B_chest) i += 15;
-          #ifdef ALLOW_DOORS
-          if (isDoorBlock(block_changes[i].block)) { i += 2; continue; }
-          #endif
-          if (isStairBlock(block_changes[i].block) || block_changes[i].block == B_furnace || isFenceBlock(block_changes[i].block) || isHorizontalFacingBlock(block_changes[i].block) || block_changes[i].block == B_lantern) i += 1;
+          if (block_changes[i].block == BLOCK_CHANGE_EMPTY) continue;
+          i += blockChangeExtraSlots(block_changes, block_changes_count, i);
           if (i >= block_changes_count) block_changes_count = i + 1;
         }
         rebuildBlockChangeIndexes();

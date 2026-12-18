@@ -36,7 +36,7 @@ static cJSON *serializeBlockChanges(void) {
   if (!arr) return NULL;
 
   for (int i = 0; i < block_changes_count; i++) {
-    if (block_changes[i].block == 0xFF) {
+    if (block_changes[i].block == BLOCK_CHANGE_EMPTY) {
       cJSON_AddItemToArray(arr, cJSON_CreateNull());
       continue;
     }
@@ -94,7 +94,7 @@ static int deserializeBlockChanges(cJSON *arr) {
   #ifdef INFINITE_BLOCK_CHANGES
   block_changes_count = count;
   for (int i = count; i < block_changes_capacity; i++) {
-    block_changes[i].block = 0xFF;
+    block_changes[i].block = BLOCK_CHANGE_EMPTY;
   }
   #else
   if (count > MAX_BLOCK_CHANGES) count = MAX_BLOCK_CHANGES;
@@ -106,12 +106,12 @@ static int deserializeBlockChanges(cJSON *arr) {
       cJSON *obj = cJSON_GetArrayItem(arr, i);
 
       if (cJSON_IsNull(obj)) {
-        block_changes[i].block = 0xFF;
+        block_changes[i].block = BLOCK_CHANGE_EMPTY;
         continue;
       }
 
       if (!cJSON_IsObject(obj)) {
-        block_changes[i].block = 0xFF;
+        block_changes[i].block = BLOCK_CHANGE_EMPTY;
         continue;
       }
 
@@ -123,7 +123,7 @@ static int deserializeBlockChanges(cJSON *arr) {
 
       if (!cJSON_IsNumber(x) || !cJSON_IsNumber(y) || !cJSON_IsNumber(z) ||
           !cJSON_IsNumber(block) || !cJSON_IsNumber(dim)) {
-        block_changes[i].block = 0xFF;
+        block_changes[i].block = BLOCK_CHANGE_EMPTY;
         continue;
       }
 
@@ -437,7 +437,7 @@ static int deserializePlayerData(cJSON *arr) {
 static uint8_t specialBlockHasPersistedBlockChange(short x, uint8_t y, short z, uint8_t dimension) {
   for (int i = 0; i < block_changes_count; i++) {
     uint16_t b = block_changes[i].block;
-    if (b == 0xFF) continue;
+    if (b == BLOCK_CHANGE_EMPTY) continue;
 
     uint8_t matches = (
       block_changes[i].x == x &&
@@ -446,31 +446,11 @@ static uint8_t specialBlockHasPersistedBlockChange(short x, uint8_t y, short z, 
       block_changes[i].dimension == dimension
     );
 
-    if (b == B_chest) {
-      if (matches) return 1;
-      i += 15;
-      continue;
-    }
-    if (b == B_barrel) {
-      if (matches) return 1;
-      i += 14;
-      continue;
-    }
-
-    if (is_door_block(b)) {
-      if (matches) return 1;
-      i += 2;
-      continue;
-    }
-
-    if (is_stair_block(b) || b == B_furnace || b == B_ender_chest ||
-        is_fence_block(b) || is_horizontal_facing_block(b) || b == B_lantern) {
-      if (matches) return 1;
-      i += 1;
-      continue;
-    }
-
     if (matches) return 1;
+
+    // Skip extra slots only when they really belong to this block; a
+    // single-slot door/stair must not hide the edits that follow it.
+    i += blockChangeExtraSlots(block_changes, block_changes_count, i);
   }
 
   return 0;
@@ -787,7 +767,7 @@ int initSerializer(void) {
   // This handles upgrades from older world.json files and any edge cases
   // where block state was not serialized for fences, wall torches, etc.
   for (int i = 0; i < block_changes_count; i++) {
-    if (block_changes[i].block == 0xFF) continue;
+    if (block_changes[i].block == BLOCK_CHANGE_EMPTY) continue;
     uint16_t b = block_changes[i].block;
     short bx = block_changes[i].x;
     uint8_t by = (uint8_t)block_changes[i].y;
@@ -830,10 +810,7 @@ int initSerializer(void) {
       special_block_set_state(bx, by, bz, bdim, b, horizontal_facing_encode_state(rec_hang));
     }
     // Skip state entries for special blocks
-    if (is_stair_block(b) || b == B_furnace || b == B_ender_chest || is_fence_block(b) || is_horizontal_facing_block(b) || b == B_lantern) i += 1;
-    else if (is_door_block(b)) i += 2;
-    else if (b == B_chest) i += 15;
-    else if (b == B_barrel) i += 14;
+    i += blockChangeExtraSlots(block_changes, block_changes_count, i);
   }
 
   int mob_count = 0;

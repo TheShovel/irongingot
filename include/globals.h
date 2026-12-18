@@ -278,7 +278,10 @@
 // player counts. For very many players, makes movement look jittery.
 // It is not recommended to use this if BROADCAST_ALL_MOVEMENT is disabled
 // on low tickrates, as that might drastically decrease the update rate.
-#define SCALE_MOVEMENT_UPDATES_TO_PLAYER_COUNT
+// DISABLED BY DEFAULT — with BROADCAST_ALL_MOVEMENT off, this divides the
+// per-tick relay rate by the player count (4 players ≈ 5 updates/s, which
+// reads as laggy movement). The per-tick cap already bounds bandwidth.
+// #define SCALE_MOVEMENT_UPDATES_TO_PLAYER_COUNT
 
 // If defined, calculates fluid flow when blocks are updated near fluids
 // Somewhat computationally expensive and potentially unstable
@@ -478,6 +481,11 @@ typedef struct {
   uint16_t block;
   uint8_t dimension;
 } BlockChange;
+
+// Empty/removed marker for BlockChange.block. Must not collide with a real
+// block id: 0xFF collided with B_magenta_wool (255), so placed magenta wool
+// read back as terrain (grass) and was dropped on save.
+#define BLOCK_CHANGE_EMPTY 0xFFFF
 
 #pragma pack(push, 1)
 

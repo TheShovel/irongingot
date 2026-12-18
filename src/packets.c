@@ -1236,7 +1236,7 @@ int sc_chunkDataAndUpdateLight (int client_fd, int _x, int _z, uint8_t dimension
   BlockChange *block_changes_snapshot = copyBlockChangesSnapshot(&block_changes_snapshot_count);
 
   for (int i = 0; i < block_changes_snapshot_count; i ++) {
-    if (block_changes_snapshot[i].block == 0xFF) continue;
+    if (block_changes_snapshot[i].block == BLOCK_CHANGE_EMPTY) continue;
     // Only send block updates for blocks in the same dimension as this chunk
     if (block_changes_snapshot[i].dimension != dimension) continue;
     if (
@@ -1258,19 +1258,11 @@ int sc_chunkDataAndUpdateLight (int client_fd, int _x, int _z, uint8_t dimension
     ) continue;
 
     if (block_changes_snapshot[i].x < x || block_changes_snapshot[i].x >= x + 16) {
-      if (block_changes_snapshot[i].block == B_chest) {
-        if (i + 15 >= block_changes_snapshot_count) continue;
-        i += 15;
-      } else if (isStairBlock(block_changes_snapshot[i].block) || block_changes_snapshot[i].block == B_furnace || block_changes_snapshot[i].block == B_lantern) i += 1;
-      else if (isDoorBlock(block_changes_snapshot[i].block)) i += 2;
+      i += blockChangeExtraSlots(block_changes_snapshot, block_changes_snapshot_count, i);
       continue;
     }
     if (block_changes_snapshot[i].z < z || block_changes_snapshot[i].z >= z + 16) {
-      if (block_changes_snapshot[i].block == B_chest) {
-        if (i + 15 >= block_changes_snapshot_count) continue;
-        i += 15;
-      } else if (isStairBlock(block_changes_snapshot[i].block) || block_changes_snapshot[i].block == B_furnace || block_changes_snapshot[i].block == B_lantern) i += 1;
-      else if (isDoorBlock(block_changes_snapshot[i].block)) i += 2;
+      i += blockChangeExtraSlots(block_changes_snapshot, block_changes_snapshot_count, i);
       continue;
     }
 
@@ -1289,44 +1281,31 @@ int sc_chunkDataAndUpdateLight (int client_fd, int _x, int _z, uint8_t dimension
 
     #ifdef ALLOW_DOORS
     if (isDoorBlock(block_changes_snapshot[i].block)) {
-      // Skip upper half of doors - they are sent together with lower half
-      uint16_t lower_state = special_block_get_state(block_changes_snapshot[i].x, block_changes_snapshot[i].y - 1, block_changes_snapshot[i].z, block_changes_snapshot[i].dimension);
-      if (lower_state != 0) {
-        // This is an upper half (lower half exists below), skip it
-        // Still need to skip state entries
-        if (i + 2 < block_changes_snapshot_count) i += 2;
+      // The upper half is stored in the slot right after the lower half and
+      // is sent together with it below, so skip it when the scan reaches it.
+      if (i > 0 &&
+          block_changes_snapshot[i - 1].block == block_changes_snapshot[i].block &&
+          block_changes_snapshot[i - 1].x == block_changes_snapshot[i].x &&
+          block_changes_snapshot[i - 1].y == block_changes_snapshot[i].y - 1 &&
+          block_changes_snapshot[i - 1].z == block_changes_snapshot[i].z &&
+          block_changes_snapshot[i - 1].dimension == block_changes_snapshot[i].dimension) {
+        // Skip the upper entry here; the lower entry's update already sent
+        // both halves. The state entry after it is skipped by the loop.
         continue;
       }
 
-      // Bounds check: ensure i+1 and i+2 are valid indices
-      if (i + 2 >= block_changes_snapshot_count) continue;
-
-      // Read state from the unified special block table
+      // Read state from the unified special block table (lower half holds it)
       uint16_t state = special_block_get_state(block_changes_snapshot[i].x, block_changes_snapshot[i].y, block_changes_snapshot[i].z, block_changes_snapshot[i].dimension);
       uint8_t open = door_get_open(state);
       uint8_t hinge = door_get_hinge(state);
       uint8_t direction = door_get_direction(state);
 
-      // Send door with proper state (both halves). The persisted upper-half
-      // block_change is the source of truth here; the upper special_blocks entry
-      // may be absent after load/cleanup because both halves share one state.
+      // Send both halves. The upper update is always sent: legacy doors may
+      // have lost their upper block_changes entry, but the client still has
+      // the upper half and must receive state updates for it.
       sendDoorUpdate(client_fd, block_changes_snapshot[i].x, block_changes_snapshot[i].y, block_changes_snapshot[i].z, block_changes_snapshot[i].block, 0, open, direction, hinge);
-      uint8_t upper_exists = (
-        i + 1 < block_changes_snapshot_count &&
-        block_changes_snapshot[i + 1].block == block_changes_snapshot[i].block &&
-        block_changes_snapshot[i + 1].x == block_changes_snapshot[i].x &&
-        block_changes_snapshot[i + 1].y == block_changes_snapshot[i].y + 1 &&
-        block_changes_snapshot[i + 1].z == block_changes_snapshot[i].z &&
-        block_changes_snapshot[i + 1].dimension == block_changes_snapshot[i].dimension
-      );
-      if (!upper_exists) {
-        upper_exists = special_block_has_entry(block_changes_snapshot[i].x, block_changes_snapshot[i].y + 1, block_changes_snapshot[i].z, block_changes_snapshot[i].dimension);
-      }
-      if (upper_exists) {
-        sendDoorUpdate(client_fd, block_changes_snapshot[i].x, block_changes_snapshot[i].y + 1, block_changes_snapshot[i].z, block_changes_snapshot[i].block, 1, open, direction, hinge);
-      }
-      // Skip the next two entries (upper half + state data for this door)
-      i += 2;
+      sendDoorUpdate(client_fd, block_changes_snapshot[i].x, block_changes_snapshot[i].y + 1, block_changes_snapshot[i].z, block_changes_snapshot[i].block, 1, open, direction, hinge);
+      i += blockChangeExtraSlots(block_changes_snapshot, block_changes_snapshot_count, i);
       continue;
     }
     #endif
@@ -1380,31 +1359,19 @@ int sc_chunkDataAndUpdateLight (int client_fd, int _x, int _z, uint8_t dimension
         ? barrel_get_direction(state)
         : oriented_get_direction(state);
 
-      if (block_changes_snapshot[i].block == B_chest) {
-        sendOrientedUpdate(client_fd, block_changes_snapshot[i].x, block_changes_snapshot[i].y, block_changes_snapshot[i].z, block_changes_snapshot[i].block, direction);
-        if (i + 15 >= block_changes_snapshot_count) continue;
-        i += 15;
-      } else if (block_changes_snapshot[i].block == B_furnace) {
-        // Skips state entry (already handled above)
-      } else {
-        sendOrientedUpdate(client_fd, block_changes_snapshot[i].x, block_changes_snapshot[i].y, block_changes_snapshot[i].z, block_changes_snapshot[i].block, direction);
-        i += 1;
-      }
+      sendOrientedUpdate(client_fd, block_changes_snapshot[i].x, block_changes_snapshot[i].y, block_changes_snapshot[i].z, block_changes_snapshot[i].block, direction);
+      i += blockChangeExtraSlots(block_changes_snapshot, block_changes_snapshot_count, i);
       continue;
     }
 
     if (isStairBlock(block_changes_snapshot[i].block)) {
-      // Bounds check: ensure i+1 is a valid index
-      if (i + 1 >= block_changes_snapshot_count) continue;
-
       // Read state from the unified special block table
       uint16_t state = special_block_get_state(block_changes_snapshot[i].x, block_changes_snapshot[i].y, block_changes_snapshot[i].z, block_changes_snapshot[i].dimension);
       uint8_t half = stair_get_half(state);
       uint8_t direction = stair_get_direction(state);
 
       sendStairUpdate(client_fd, block_changes_snapshot[i].x, block_changes_snapshot[i].y, block_changes_snapshot[i].z, block_changes_snapshot[i].block, half, direction);
-      // Skip the next entry (state data)
-      i += 1;
+      i += blockChangeExtraSlots(block_changes_snapshot, block_changes_snapshot_count, i);
       continue;
     }
 
@@ -3335,9 +3302,15 @@ int cs_clientStatus (int client_fd) {
   if (getPlayerData(client_fd, &player)) return 1;
 
   if (id == 0) {
-    sc_respawn(client_fd, DIMENSION_OVERWORLD);
+    uint8_t respawn_old_dim = player->dimension;
     resetPlayerData(player);
+    // Respawn packet must carry the post-reset dimension (bed respawns
+    // can land in another dimension than the death one).
+    sc_respawn(client_fd, player->dimension);
     spawnPlayer(player);
+    // Move the player's entity on every other client — otherwise they
+    // keep a ghost at the death position until tracking-range re-entry.
+    broadcastPlayerRespawned(player, respawn_old_dim);
   }
 
   return 0;
@@ -4056,6 +4029,7 @@ int cs_chat (int client_fd) {
         (double)tx + 0.5, (double)ty, (double)tz + 0.5,
         (float)player->yaw * 180.0f / 127.0f, (float)player->pitch * 90.0f / 127.0f);
     }
+    notePlayerNetTeleport(player, (double)tx + 0.5, (double)ty, (double)tz + 0.5);
     char response[128];
     int resp_len = snprintf(response, sizeof(response), "§7Teleported to §f%d, %d, %d", tx, ty, tz);
     sc_systemChat(client_fd, response, (uint16_t)resp_len);
@@ -4084,6 +4058,7 @@ int cs_chat (int client_fd) {
         (double)sx + 0.5, (double)sy, (double)sz + 0.5,
         (float)player->yaw * 180.0f / 127.0f, (float)player->pitch * 90.0f / 127.0f);
     }
+    notePlayerNetTeleport(player, (double)sx + 0.5, (double)sy, (double)sz + 0.5);
 
     const char msg[] = "§7Teleported to world spawn.";
     sc_systemChat(client_fd, (char *)msg, (uint16_t)sizeof(msg) - 1);
@@ -4294,6 +4269,7 @@ int cs_chat (int client_fd) {
           (double)found_x + 0.5, (double)found_y, (double)found_z + 0.5,
           (float)player->yaw * 180.0f / 127.0f, (float)player->pitch * 90.0f / 127.0f);
       }
+      notePlayerNetTeleport(player, (double)found_x + 0.5, (double)found_y, (double)found_z + 0.5);
       const char* biome_name = getBiomeName(found_biome);
       char response[192];
       int resp_len = snprintf(response, sizeof(response), "§7Found §f%s§7 at §f%d, %d, %d§7. Teleported!", biome_name, found_x, found_y, found_z);
@@ -4349,6 +4325,7 @@ int cs_chat (int client_fd) {
                 (double)sx + 0.5, (double)sy, (double)sz + 0.5,
                 (float)player->yaw * 180.0f / 127.0f, (float)player->pitch * 90.0f / 127.0f);
         }
+        notePlayerNetTeleport(player, (double)sx + 0.5, (double)sy, (double)sz + 0.5);
         char response[192];
         int resp_len = snprintf(response, sizeof(response), "§7Found §f%s§7 at §f%d, %d, %d§7. Teleported!", sname, sx, sy, sz);
         sc_systemChat(client_fd, response, (uint16_t)resp_len);

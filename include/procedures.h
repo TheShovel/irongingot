@@ -32,6 +32,8 @@ void broadcastPlayerMetadata (PlayerData *player);
 void broadcastPlayerEquipment (PlayerData *player);
 void broadcastMobMetadata (int client_fd, int entity_id);
 void broadcastPlayerMovement (PlayerData *player, double x, double y, double z, float yaw_deg, float pitch_deg, uint8_t rotation_only);
+void notePlayerNetTeleport (PlayerData *mover, double x, double y, double z);
+void broadcastPlayerRespawned (PlayerData *player, uint8_t old_dim);
 void broadcastMobSound (int entity_id, int sound_id, int category, float volume, float pitch);
 
 uint8_t serverSlotToClientSlot (int window_id, uint8_t slot);
@@ -43,6 +45,12 @@ uint8_t isChunkModified (int chunk_x, int chunk_z);
 void rebuildBlockChangeIndexes (void);
 BlockChange *copyBlockChangesSnapshot (int *count);
 void freeBlockChangesSnapshot (BlockChange *snapshot);
+// Number of contiguous block_changes slots a block needs (base + extras).
+uint8_t blockChangeSlotCount (uint16_t block);
+// Number of extra slots to skip after entry i in a block_changes scan.
+// Validates the following entries really are that block's extra slots, so
+// corrupted/legacy single-slot entries don't swallow later edits.
+int blockChangeExtraSlots (const BlockChange *entries, int count, int i);
 
 uint8_t isInstantlyMined (PlayerData *player, uint16_t block);
 uint8_t isColumnBlock (uint16_t block);
@@ -68,13 +76,13 @@ uint16_t getDoorItemFromBlock (uint16_t block);
 uint8_t getDoorBlockFromItem (uint16_t item);
 uint8_t isDoorOpen (short x, uint8_t y, short z, uint8_t dimension);
 uint16_t getDoorStateId (uint16_t block, uint8_t is_upper, uint8_t open, uint8_t direction, uint8_t hinge);
-void sendDoorUpdate (int client_fd, short x, uint8_t y, short z, uint16_t block, uint8_t is_upper, uint8_t open, uint8_t direction, uint8_t hinge);
+void sendDoorUpdate (int client_fd, short x, int16_t y, short z, uint16_t block, uint8_t is_upper, uint8_t open, uint8_t direction, uint8_t hinge);
 uint16_t getTrapdoorStateId (uint16_t block, uint8_t open, uint8_t direction, uint8_t half);
-void sendTrapdoorUpdate (int client_fd, short x, uint8_t y, short z, uint16_t block, uint8_t open, uint8_t direction, uint8_t half);
+void sendTrapdoorUpdate (int client_fd, short x, int16_t y, short z, uint16_t block, uint8_t open, uint8_t direction, uint8_t half);
 uint16_t getOrientedStateId (uint16_t block, uint8_t direction);
-void sendOrientedUpdate (int client_fd, short x, uint8_t y, short z, uint16_t block, uint8_t direction);
+void sendOrientedUpdate (int client_fd, short x, int16_t y, short z, uint16_t block, uint8_t direction);
 uint16_t getStairStateId (uint16_t block, uint8_t half, uint8_t direction);
-void sendStairUpdate (int client_fd, short x, uint8_t y, short z, uint16_t block, uint8_t half, uint8_t direction);
+void sendStairUpdate (int client_fd, short x, int16_t y, short z, uint16_t block, uint8_t half, uint8_t direction);
 #endif
 
 uint16_t getMiningResult (uint16_t held_item, uint16_t block);

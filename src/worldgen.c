@@ -3867,11 +3867,11 @@ uint16_t buildEndChunkSection(int cx, int cy, int cz) {
   BlockChange *block_changes_snapshot = copyBlockChangesSnapshot(&block_changes_snapshot_count);
   if (block_changes_snapshot_count > 0 && block_changes_snapshot != NULL) {
     for (int i = 0; i < block_changes_snapshot_count; i++) {
-      if (block_changes_snapshot[i].block == 0xFF) continue;
+      if (block_changes_snapshot[i].block == BLOCK_CHANGE_EMPTY) continue;
+      // State-entry sentinel: not a real block, never write it as air.
+      if (block_changes_snapshot[i].x == 0 && block_changes_snapshot[i].y == 0) continue;
       if (is_stair_block(block_changes_snapshot[i].block) || is_oriented_block(block_changes_snapshot[i].block)) {
-        if (block_changes_snapshot[i].block == B_chest) i += 15;
-        else if (block_changes_snapshot[i].block == B_barrel) i += 14;
-        else if (is_stair_block(block_changes_snapshot[i].block) || block_changes_snapshot[i].block == B_furnace || block_changes_snapshot[i].block == B_ender_chest) i += 1;
+        i += blockChangeExtraSlots(block_changes_snapshot, block_changes_snapshot_count, i);
         continue;
       }
       if (block_changes_snapshot[i].dimension != DIMENSION_END ||
@@ -3893,7 +3893,7 @@ uint16_t buildEndChunkSection(int cx, int cy, int cz) {
 
 uint16_t getRawBlockAt2 (int x, int y, int z, uint8_t dimension) {
   uint16_t block_change = getBlockChange(x, y, z, dimension);
-  if (block_change != 0xFF) return block_change;
+  if (block_change != BLOCK_CHANGE_EMPTY) return block_change;
 
   uint32_t bh = (uint32_t)x * 73856093u ^ (uint32_t)(uint16_t)y * 19349663u ^
                 (uint32_t)z * 83492791u ^ (uint32_t)dimension * 2654435761u;
@@ -4171,10 +4171,11 @@ uint16_t buildNetherChunkSection(int cx, int cy, int cz) {
     BlockChange *block_changes_snapshot = copyBlockChangesSnapshot(&block_changes_snapshot_count);
     if (block_changes_snapshot_count > 0 && block_changes_snapshot != NULL) {
         for (int i = 0; i < block_changes_snapshot_count; i ++) {
-            if (block_changes_snapshot[i].block == 0xFF) continue;
+            if (block_changes_snapshot[i].block == BLOCK_CHANGE_EMPTY) continue;
+            // State-entry sentinel: not a real block, never write it as air.
+            if (block_changes_snapshot[i].x == 0 && block_changes_snapshot[i].y == 0) continue;
             if (is_stair_block(block_changes_snapshot[i].block) || is_oriented_block(block_changes_snapshot[i].block)) {
-                if (block_changes_snapshot[i].block == B_chest) i += 15;
-                else if (is_stair_block(block_changes_snapshot[i].block) || block_changes_snapshot[i].block == B_furnace) i += 1;
+                i += blockChangeExtraSlots(block_changes_snapshot, block_changes_snapshot_count, i);
                 continue;
             }
             if (block_changes_snapshot[i].dimension != DIMENSION_NETHER ||
@@ -4284,12 +4285,12 @@ uint16_t buildChunkSection (int cx, int cy, int cz, uint8_t dimension) {
   // global palette. They are sent via individual block update packets after the
   // chunk bulk (see sc_chunkDataAndUpdateLight).
   for (int i = 0; i < block_changes_snapshot_count; i ++) {
-    if (block_changes_snapshot[i].block == 0xFF) continue;
+    if (block_changes_snapshot[i].block == BLOCK_CHANGE_EMPTY) continue;
+    // State-entry sentinel: not a real block, never write it as air.
+    if (block_changes_snapshot[i].x == 0 && block_changes_snapshot[i].y == 0) continue;
     // Skip special blocks — they use block updates, not chunk data
     if (is_stair_block(block_changes_snapshot[i].block) || is_oriented_block(block_changes_snapshot[i].block) || is_fence_block(block_changes_snapshot[i].block) || is_horizontal_facing_block(block_changes_snapshot[i].block) || is_bed_block(block_changes_snapshot[i].block) || block_changes_snapshot[i].block == B_lantern) {
-      if (block_changes_snapshot[i].block == B_chest) i += 15;
-      else if (block_changes_snapshot[i].block == B_barrel) i += 14;
-      else if (is_stair_block(block_changes_snapshot[i].block) || block_changes_snapshot[i].block == B_furnace || block_changes_snapshot[i].block == B_ender_chest || is_fence_block(block_changes_snapshot[i].block) || is_horizontal_facing_block(block_changes_snapshot[i].block) || block_changes_snapshot[i].block == B_lantern) i += 1;
+      i += blockChangeExtraSlots(block_changes_snapshot, block_changes_snapshot_count, i);
       continue;
     }
     #ifdef ALLOW_DOORS

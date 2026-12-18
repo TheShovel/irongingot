@@ -881,6 +881,34 @@ static void resetPlayerNetworkTracking(int player_index) {
   }
 }
 
+// Records an absolute player teleport (commands, ender pearls) that was
+// broadcast to other players, resyncing the per-observer relative-move
+// baseline to the same coordinates. Without this the client's entity sits
+// at the new position while the baseline still holds the old one, so every
+// later move_entity_pos delta is applied on top of the teleport offset and
+// the entity drifts permanently.
+void notePlayerNetTeleport (PlayerData *mover, double x, double y, double z) {
+  int m = getPlayerIndexByPointer(mover);
+  if (m < 0 || mover->client_fd == -1) return;
+  uint8_t yaw_byte = (uint8_t)mover->yaw;
+  uint8_t pitch_byte = (uint8_t)mover->pitch;
+  for (int o = 0; o < MAX_PLAYERS; o++) {
+    if (o == m) continue;
+    PlayerData *observer = &player_data[o];
+    // Only observers that actually received the teleport packet (same
+    // dimension, finished loading, in play) get their baseline updated.
+    if (observer->client_fd == -1 || (observer->flags & 0x20)) continue;
+    if (observer->dimension != mover->dimension) continue;
+    if (!isClientInPlay(observer->client_fd)) continue;
+    player_net_x[m][o] = x;
+    player_net_y[m][o] = y;
+    player_net_z[m][o] = z;
+    player_net_yaw[m][o] = yaw_byte;
+    player_net_pitch[m][o] = pitch_byte;
+    player_net_valid[m] |= (uint16_t)(1u << o);
+  }
+}
+
 static void updatePlayerTracking(void) {
   double range_sq = getEntityTrackDistSq();
   for (int m = 0; m < MAX_PLAYERS; m++) {
@@ -913,6 +941,16 @@ void broadcastPlayerMovement(PlayerData *player, double x, double y, double z,
     float yaw_deg, float pitch_deg, uint8_t rotation_only) {
   int mover_index = getPlayerIndexByPointer(player);
   if (mover_index < 0 || player->client_fd == -1) return;
+  // Rotation-only packets carry no coordinates, so the caller's x/y/z are
+  // not meaningful (they can be uninitialized garbage, typically 0,0,0).
+  // Use the player's stored position instead: it feeds both the tracking
+  // range check and the absolute fallback below. Without this, the first
+  // packet after an observer starts tracking a player (e.g. right after a
+  // player joins) can teleport that player to 0,0,0 on the observer's
+  // client, after which relative moves get applied on top of the wrong
+  // origin. If the delta to the baseline is ever too large, we fall back
+  // to an absolute teleport anyway (see below).
+  if (rotation_only) playerEntityPos(player, &x, &y, &z);
   int entity_id = player->client_fd;
   uint8_t yaw_byte = (uint8_t)player->yaw;
   uint8_t pitch_byte = (uint8_t)player->pitch;
@@ -1396,6 +1434,17 @@ void handlePlayerDisconnect (int client_fd) {
 
 // Marks a client as connected and broadcasts their data to other players
 void handlePlayerJoin (PlayerData* player) {
+  // Play packets must never be sent while the client is still in the
+  // login/configuration states — the vanilla client disconnects with
+  // "Received unknown packet id 126" (Declare Recipes 0x7E) if it gets
+  // one there. This happens when the 3-second loading fallback fires
+  // before a slow or reconnecting client has finished configuration.
+  // Pin the fallback timer so the join is retried next tick instead.
+  if (player == NULL || player->client_fd == -1 || !isClientInPlay(player->client_fd)) {
+    if (player != NULL && player->flagval_16 > (uint16_t)(3 * TICKS_PER_SECOND))
+      player->flagval_16 = (uint16_t)(3 * TICKS_PER_SECOND) + 1;
+    return;
+  }
   int join_index = getPlayerIndexByPointer(player);
   if (join_index >= 0) resetPlayerNetworkTracking(join_index);
 
@@ -2144,7 +2193,7 @@ void rebuildBlockChangeIndexes (void) {
   clear_modified_chunk_table();
 
   for (int i = 0; i < block_changes_count; i++) {
-    if (block_changes[i].block == 0xFF) continue;
+    if (block_changes[i].block == BLOCK_CHANGE_EMPTY) continue;
     int chunk_x = div_floor(block_changes[i].x, 16);
     int chunk_z = div_floor(block_changes[i].z, 16);
     mark_modified_chunk(chunk_x, chunk_z);
@@ -2202,11 +2251,11 @@ static void blockchange_hash_remove(short x, int16_t y, short z, uint8_t dimensi
   if (blockchange_hash_x[idx] == x && blockchange_hash_z[idx] == z &&
       blockchange_hash_y[idx] == y && blockchange_hash_dim[idx] == dimension &&
       blockchange_hash_ages[idx] == blockchange_hash_epoch) {
-    blockchange_hash_block[idx] = 0xFF;
+    blockchange_hash_block[idx] = BLOCK_CHANGE_EMPTY;
   }
 }
 
-// Look up a block in the hash table. Returns 0xFF if not found.
+// Look up a block in the hash table. Returns BLOCK_CHANGE_EMPTY if not found.
 static inline uint16_t blockchange_hash_get(short x, int16_t y, short z, uint8_t dimension) {
   uint32_t h = block_lookup_hash(x, y, z, dimension);
   uint32_t idx = h & BLOCKCHANGE_HASH_MASK;
@@ -2215,7 +2264,7 @@ static inline uint16_t blockchange_hash_get(short x, int16_t y, short z, uint8_t
       blockchange_hash_y[idx] == y && blockchange_hash_dim[idx] == dimension) {
     return blockchange_hash_block[idx];
   }
-  return 0xFF;
+  return BLOCK_CHANGE_EMPTY;
 }
 
 static inline void notify_block_change_mutation(short x, short z, uint8_t dimension) {
@@ -2244,7 +2293,7 @@ uint16_t getBlockChange (short x, int16_t y, short z, uint8_t dimension) {
   // Fast path: thread-local hash table for O(1) block change lookup
   {
     uint16_t fast_block = blockchange_hash_get(x, y, z, dimension);
-    if (fast_block != 0xFF) {
+    if (fast_block != BLOCK_CHANGE_EMPTY) {
       cached->x = x;
       cached->y = y;
       cached->z = z;
@@ -2256,9 +2305,9 @@ uint16_t getBlockChange (short x, int16_t y, short z, uint8_t dimension) {
   }
 
   // Fallback: linear scan (only when hash table misses)
-  uint16_t block = 0xFF;
+  uint16_t block = BLOCK_CHANGE_EMPTY;
   for (int i = 0; i < block_changes_count; i ++) {
-    if (block_changes[i].block == 0xFF) continue;
+    if (block_changes[i].block == BLOCK_CHANGE_EMPTY) continue;
     if (
       block_changes[i].x == x &&
       block_changes[i].y == y &&
@@ -2269,35 +2318,22 @@ uint16_t getBlockChange (short x, int16_t y, short z, uint8_t dimension) {
       break;
     }
     #ifdef ALLOW_DOORS
-    // Skip door upper half and state data
+    // The door upper half is stored in the slot after the base. Check it
+    // before skipping the group so getBlockAt2() can see it.
     if (is_door_block(block_changes[i].block)) {
-      // Check if upper half matches before skipping
       if (i + 1 < block_changes_count &&
-          block_changes[i + 1].x == x && block_changes[i + 1].y == y && block_changes[i + 1].z == z &&
-          block_changes[i + 1].dimension == dimension) {
+          block_changes[i + 1].x == x && block_changes[i + 1].y == y &&
+          block_changes[i + 1].z == z && block_changes[i + 1].dimension == dimension) {
         block = block_changes[i + 1].block;
         break;
       }
-      i += 2;
-      continue;
     }
     #endif
-    // Skip stair, furnace, ender_chest, fence, horizontal facing, and lantern state data
-    if (is_stair_block(block_changes[i].block) || block_changes[i].block == B_furnace || block_changes[i].block == B_ender_chest || is_fence_block(block_changes[i].block) || is_horizontal_facing_block(block_changes[i].block) || block_changes[i].block == B_lantern) {
-      i += 1;
-    }
-    // Skip chest/barrel inventory entries
-    if (block_changes[i].block == B_chest) {
-      if (i + 15 >= block_changes_count) break;
-      i += 15;
-    } else if (block_changes[i].block == B_barrel) {
-      if (i + 14 >= block_changes_count) break;
-      i += 14;
-    }
+    i += blockChangeExtraSlots(block_changes, block_changes_count, i);
   }
 
   // Cache the result in the hash table for future lookups
-  if (block != 0xFF) {
+  if (block != BLOCK_CHANGE_EMPTY) {
     blockchange_hash_set(x, y, z, dimension, block);
   }
 
@@ -2348,6 +2384,47 @@ uint8_t getOrInferNetherPortalAxis(short x, uint8_t y, short z, uint8_t dimensio
   return axis_z;
 }
 
+// Clears the extra slots of a multi-slot block at idx. Only clears entries
+// that actually look like this block's extras: a legacy single-slot door/
+// stair must not wipe the unrelated edits stored after it.
+static void clearBlockChangeExtras (int idx) {
+  if (idx < 0 || idx >= block_changes_count) return;
+  uint16_t b = block_changes[idx].block;
+  if (b == B_chest) {
+    for (int j = 1; j < 16 && idx + j < block_changes_count; j++) {
+      if (block_changes[idx + j].x != 0 || block_changes[idx + j].y != 0 ||
+          block_changes[idx + j].z != 0 || block_changes[idx + j].block != 0) return;
+    }
+    for (int j = 1; j < 16 && idx + j < block_changes_count; j++)
+      block_changes[idx + j].block = BLOCK_CHANGE_EMPTY;
+  } else if (b == B_barrel) {
+    for (int j = 1; j < 15 && idx + j < block_changes_count; j++) {
+      if (block_changes[idx + j].x != 0 || block_changes[idx + j].y != 0 ||
+          block_changes[idx + j].z != 0 || block_changes[idx + j].block != 0) return;
+    }
+    for (int j = 1; j < 15 && idx + j < block_changes_count; j++)
+      block_changes[idx + j].block = BLOCK_CHANGE_EMPTY;
+  } else if (is_door_block(b)) {
+    if (idx + 2 < block_changes_count &&
+        block_changes[idx + 1].block == b &&
+        block_changes[idx + 1].x == block_changes[idx].x &&
+        block_changes[idx + 1].y == block_changes[idx].y + 1 &&
+        block_changes[idx + 1].z == block_changes[idx].z &&
+        block_changes[idx + 1].dimension == block_changes[idx].dimension) {
+      block_changes[idx + 1].block = BLOCK_CHANGE_EMPTY;
+      block_changes[idx + 2].block = BLOCK_CHANGE_EMPTY;
+    }
+  } else if (is_stair_block(b) || b == B_furnace || b == B_ender_chest ||
+             is_fence_block(b) || is_horizontal_facing_block(b) || b == B_lantern) {
+    if (idx + 1 < block_changes_count &&
+        block_changes[idx + 1].x == 0 && block_changes[idx + 1].y == 0 &&
+        block_changes[idx + 1].z == block_changes[idx].z &&
+        block_changes[idx + 1].block <= 4) {
+      block_changes[idx + 1].block = BLOCK_CHANGE_EMPTY;
+    }
+  }
+}
+
 uint8_t makeBlockChange (short x, int16_t y, short z, uint16_t block, uint8_t dimension) {
 
   // Transmit block update to all in-game clients
@@ -2383,24 +2460,9 @@ uint8_t makeBlockChange (short x, int16_t y, short z, uint16_t block, uint8_t di
   int write_from = -1;
   int write_to = -1;
 
-  // Helper macro to clear old special block entries at a position
-  #define CLEAR_OLD_SPECIAL_ENTRIES(idx) \
-    do { \
-      if (block_changes[idx].block == B_chest) { \
-        for (int j = 1; j < 16 && (idx) + j < block_changes_count; j++) block_changes[(idx) + j].block = 0xFF; \
-      } else if (block_changes[idx].block == B_barrel) { \
-        for (int j = 1; j < 15 && (idx) + j < block_changes_count; j++) block_changes[(idx) + j].block = 0xFF; \
-      } else if (is_door_block(block_changes[idx].block)) { \
-        if ((idx) + 1 < block_changes_count) block_changes[(idx) + 1].block = 0xFF; \
-        if ((idx) + 2 < block_changes_count) block_changes[(idx) + 2].block = 0xFF; \
-      } else if (is_stair_block(block_changes[idx].block) || block_changes[idx].block == B_furnace || block_changes[idx].block == B_ender_chest || is_fence_block(block_changes[idx].block) || is_horizontal_facing_block(block_changes[idx].block) || block_changes[idx].block == B_lantern) { \
-        if ((idx) + 1 < block_changes_count) block_changes[(idx) + 1].block = 0xFF; \
-      } \
-    } while (0)
-
   pthread_mutex_lock(&block_changes_mutex);
 
-  // In the block_changes array, 0xFF indicates a missing/restored entry.
+  // In the block_changes array, BLOCK_CHANGE_EMPTY indicates a missing entry.
   // We track the position of the first such "gap" for when the operation
   // isn't replacing an existing block change.
   int first_gap = block_changes_count;
@@ -2408,7 +2470,7 @@ uint8_t makeBlockChange (short x, int16_t y, short z, uint16_t block, uint8_t di
   // Prioritize replacing entries with matching coordinates
   // This prevents having conflicting entries for one set of coordinates
   for (int i = 0; i < block_changes_count; i ++) {
-    if (block_changes[i].block == 0xFF) {
+    if (block_changes[i].block == BLOCK_CHANGE_EMPTY) {
       if (first_gap == block_changes_count) first_gap = i;
       continue;
     }
@@ -2422,17 +2484,31 @@ uint8_t makeBlockChange (short x, int16_t y, short z, uint16_t block, uint8_t di
       if (block_changes[i].block == B_nether_portal && block != B_nether_portal) {
         special_block_clear(x, y, z, dimension);
       }
-      CLEAR_OLD_SPECIAL_ENTRIES(i);
+      clearBlockChangeExtras(i);
 
       if ((block == B_chest || block == B_barrel) && block_changes[i].block != block) {
-        block_changes[i].block = 0xFF;
+        block_changes[i].block = BLOCK_CHANGE_EMPTY;
         if (is_base_block) special_block_clear(x, y, z, dimension);
         continue;
       }
 
       if (is_base_block) {
-        block_changes[i].block = 0xFF;
+        block_changes[i].block = BLOCK_CHANGE_EMPTY;
         special_block_clear(x, y, z, dimension);
+      } else if (blockChangeSlotCount(block) > 1) {
+        // Multi-slot block on an already-edited position. Writing only the
+        // base entry would leave the extra slots missing/non-contiguous,
+        // and every index-skip scan over block_changes would then swallow
+        // the following unrelated edits (grass/decorations "growing back",
+        // door uppers not updating). Drop the old entry and let the gap
+        // allocator below write the full layout.
+        uint16_t old_block = block_changes[i].block;
+        block_changes[i].block = BLOCK_CHANGE_EMPTY;
+        special_block_clear(x, y, z, dimension);
+        if (is_door_block(old_block)) {
+          special_block_clear(x, y + 1, z, dimension);
+        }
+        break;
       } else {
         block_changes[i].block = block;
         block_changes[i].dimension = dimension;
@@ -2480,13 +2556,10 @@ uint8_t makeBlockChange (short x, int16_t y, short z, uint16_t block, uint8_t di
       notify_block_change_mutation(x, z, dimension);
       return 0;
     }
-    // Skip extra entries for special blocks during search
-    if (block_changes[i].block == B_chest) { if (i + 15 >= block_changes_count) break; i += 15; continue; }
-    if (block_changes[i].block == B_barrel) { if (i + 14 >= block_changes_count) break; i += 14; continue; }
-    #ifdef ALLOW_DOORS
-    if (is_door_block(block_changes[i].block)) { if (i + 2 >= block_changes_count) break; i += 2; continue; }
-    #endif
-    if (is_stair_block(block_changes[i].block) || block_changes[i].block == B_furnace || block_changes[i].block == B_ender_chest || is_fence_block(block_changes[i].block) || is_horizontal_facing_block(block_changes[i].block) || block_changes[i].block == B_lantern) { i += 1; }
+    // Skip the extra slots of multi-slot blocks (chest/door/stair/etc).
+    // The helper validates the next entries really belong to this block, so
+    // a legacy single-slot entry can't make the scan skip unrelated edits.
+    i += blockChangeExtraSlots(block_changes, block_changes_count, i);
   }
 
   // Don't create a new entry if it contains the base terrain block
@@ -2496,14 +2569,7 @@ uint8_t makeBlockChange (short x, int16_t y, short z, uint16_t block, uint8_t di
   }
 
   // Determine how many block_changes entries this block needs
-  int slots_needed = 1;
-  if (block == B_chest) slots_needed = 16;
-  else if (block == B_barrel) slots_needed = 15;
-  else if (block == B_ender_chest) slots_needed = 2;
-  #ifdef ALLOW_DOORS
-  else if (is_door_block(block)) slots_needed = 3;
-  #endif
-  else if (is_stair_block(block) || block == B_furnace || is_fence_block(block) || is_horizontal_facing_block(block) || block == B_lantern) slots_needed = 2;
+  int slots_needed = blockChangeSlotCount(block);
 
   // Find or create a gap of sufficient size
   int last_real_entry = first_gap - 1;
@@ -2522,7 +2588,7 @@ uint8_t makeBlockChange (short x, int16_t y, short z, uint16_t block, uint8_t di
         return 1;
       }
       block_changes = new_block_changes;
-      for (int j = block_changes_capacity; j < new_capacity; j ++) block_changes[j].block = 0xFF;
+      for (int j = block_changes_capacity; j < new_capacity; j ++) block_changes[j].block = BLOCK_CHANGE_EMPTY;
       terminal_ui_log("Block changes expanded: %d -> %d", block_changes_capacity, new_capacity);
       block_changes_capacity = new_capacity;
     }
@@ -2530,7 +2596,7 @@ uint8_t makeBlockChange (short x, int16_t y, short z, uint16_t block, uint8_t di
     if (i >= MAX_BLOCK_CHANGES) break;
     #endif
 
-    if (block_changes[i].block != 0xFF) {
+    if (block_changes[i].block != BLOCK_CHANGE_EMPTY) {
       last_real_entry = i;
       continue;
     }
@@ -3318,7 +3384,7 @@ uint16_t getDoorStateId (uint16_t block, uint8_t is_upper, uint8_t open, uint8_t
 }
 
 // Send door block update with proper state
-void sendDoorUpdate (int client_fd, short x, uint8_t y, short z, uint16_t block, uint8_t is_upper, uint8_t open, uint8_t direction, uint8_t hinge) {
+void sendDoorUpdate (int client_fd, short x, int16_t y, short z, uint16_t block, uint8_t is_upper, uint8_t open, uint8_t direction, uint8_t hinge) {
   startPacket(client_fd, 0x08);
   writeUint64(client_fd, (((int64_t)x & 0x3FFFFFF) << 38) | (((int64_t)z & 0x3FFFFFF) << 12) | (y & 0xFFF));
   writeVarInt(client_fd, get_door_state_id(block, is_upper, open, direction, hinge));
@@ -3331,7 +3397,7 @@ uint16_t getTrapdoorStateId (uint16_t block, uint8_t open, uint8_t direction, ui
 }
 
 // Send trapdoor block update with proper state
-void sendTrapdoorUpdate (int client_fd, short x, uint8_t y, short z, uint16_t block, uint8_t open, uint8_t direction, uint8_t half) {
+void sendTrapdoorUpdate (int client_fd, short x, int16_t y, short z, uint16_t block, uint8_t open, uint8_t direction, uint8_t half) {
   startPacket(client_fd, 0x08);
   writeUint64(client_fd, (((int64_t)x & 0x3FFFFFF) << 38) | (((int64_t)z & 0x3FFFFFF) << 12) | (y & 0xFFF));
   writeVarInt(client_fd, get_trapdoor_state_id(block, open, direction, half));
@@ -3344,7 +3410,7 @@ uint16_t getOrientedStateId (uint16_t block, uint8_t direction) {
 }
 
 // Send oriented block update with proper state
-void sendOrientedUpdate (int client_fd, short x, uint8_t y, short z, uint16_t block, uint8_t direction) {
+void sendOrientedUpdate (int client_fd, short x, int16_t y, short z, uint16_t block, uint8_t direction) {
   startPacket(client_fd, 0x08);
   writeUint64(client_fd, (((int64_t)x & 0x3FFFFFF) << 38) | (((int64_t)z & 0x3FFFFFF) << 12) | (y & 0xFFF));
   writeVarInt(client_fd, get_oriented_state_id(block, direction));
@@ -3357,7 +3423,7 @@ uint16_t getStairStateId (uint16_t block, uint8_t half, uint8_t direction) {
 }
 
 // Send stair block update with proper state
-void sendStairUpdate (int client_fd, short x, uint8_t y, short z, uint16_t block, uint8_t half, uint8_t direction) {
+void sendStairUpdate (int client_fd, short x, int16_t y, short z, uint16_t block, uint8_t half, uint8_t direction) {
   startPacket(client_fd, 0x08);
   writeUint64(client_fd, (((int64_t)x & 0x3FFFFFF) << 38) | (((int64_t)z & 0x3FFFFFF) << 12) | (y & 0xFFF));
   writeVarInt(client_fd, get_stair_state_id(block, half, direction));
@@ -3539,6 +3605,54 @@ uint8_t handlePlayerEating (PlayerData *player, uint8_t just_check) {
 static void enqueueFluidUpdate (short x, int16_t y, short z, uint8_t dimension, uint16_t fluid, uint16_t block);
 void checkFluidUpdate (short x, int16_t y, short z, uint16_t block, uint8_t dimension);
 
+// Number of contiguous block_changes slots a block needs (base + extras).
+uint8_t blockChangeSlotCount (uint16_t block) {
+  if (block == B_chest) return 16;
+  if (block == B_barrel) return 15;
+  #ifdef ALLOW_DOORS
+  if (is_door_block(block)) return 3;
+  #endif
+  if (is_stair_block(block) || block == B_furnace || block == B_ender_chest ||
+      is_fence_block(block) || is_horizontal_facing_block(block) || block == B_lantern) return 2;
+  return 1;
+}
+
+// Number of extra slots to skip after entry i in a block_changes scan.
+// Only skips when the following entries actually look like this block's
+// extra slots. Legacy/corrupted entries that are missing their extras
+// (e.g. a door stored as a single slot) must NOT swallow the real edits
+// that happen to follow them.
+int blockChangeExtraSlots (const BlockChange *entries, int count, int i) {
+  if (i < 0 || i >= count) return 0;
+  uint16_t b = entries[i].block;
+  if (b == BLOCK_CHANGE_EMPTY) return 0;
+  if (b == B_chest) return (i + 15 < count) ? 15 : 0;
+  if (b == B_barrel) return (i + 14 < count) ? 14 : 0;
+  #ifdef ALLOW_DOORS
+  if (is_door_block(b)) {
+    if (i + 2 < count &&
+        entries[i + 1].block == b &&
+        entries[i + 1].x == entries[i].x &&
+        entries[i + 1].y == entries[i].y + 1 &&
+        entries[i + 1].z == entries[i].z &&
+        entries[i + 1].dimension == entries[i].dimension) {
+      return 2;
+    }
+    return 0;
+  }
+  #endif
+  if (is_stair_block(b) || b == B_furnace || b == B_ender_chest ||
+      is_fence_block(b) || is_horizontal_facing_block(b) || b == B_lantern) {
+    // State entries carry the block's z and a small payload in .block.
+    if (i + 1 < count && entries[i + 1].x == 0 && entries[i + 1].y == 0 &&
+        entries[i + 1].z == entries[i].z && entries[i + 1].block <= 4) {
+      return 1;
+    }
+    return 0;
+  }
+  return 0;
+}
+
 static uint16_t fluidBaseForBlock (uint16_t block) {
   if (block >= B_water && block < B_water + 8) return B_water;
   if (block >= B_lava && block < B_lava + 4) return B_lava;
@@ -3717,7 +3831,11 @@ void handleFluidMovement (short x, int16_t y, short z, uint8_t dimension, uint16
           enqueueFluidUpdate(x, y - 1, z, dimension, fluid, new_block);
         }
       }
-      return;
+      // Same fluid below: nothing left to pour into, but do NOT return —
+      // the horizontal spread below must still run. Returning here meant
+      // any fluid block with fluid beneath it (i.e. every block inside a
+      // generated lake or lava sea) never flowed sideways into blocks
+      // broken next to it; only single-layer placed fluids spread.
     } else if (below_fluid == 0 && isFluidReplaceableBlock(below)) {
       uint16_t new_block = (uint16_t)(fluid + 1);
       makeBlockChange(x, y - 1, z, new_block, dimension);
@@ -4270,7 +4388,7 @@ void handlePlayerAction (PlayerData *player, int action, short x, short y, short
     // Check if this is the upper half of a door
     uint8_t is_upper_half = 0;
     short door_x = x;
-    uint8_t door_y = y;
+    int16_t door_y = y;
     short door_z = z;
 
     // Search for a door lower half at y-1
@@ -4642,6 +4760,8 @@ static void syncDimensionEntities(PlayerData *player, uint8_t old_dim) {
   // 1. Tell other players in the OLD dimension to remove this player
   for (int i = 0; i < MAX_PLAYERS; i++) {
     if (player_data[i].client_fd == -1 || player_data[i].client_fd == player->client_fd) continue;
+    if (player_data[i].flags & 0x20) continue;  // still loading: no entity yet, and Play packets would disconnect it
+    if (!isClientInPlay(player_data[i].client_fd)) continue;
     if (player_data[i].dimension == old_dim) {
       sc_removeEntity(player_data[i].client_fd, player->client_fd);
     }
@@ -4650,6 +4770,8 @@ static void syncDimensionEntities(PlayerData *player, uint8_t old_dim) {
   // 2. Tell other players in the NEW dimension to spawn this player
   for (int i = 0; i < MAX_PLAYERS; i++) {
     if (player_data[i].client_fd == -1 || player_data[i].client_fd == player->client_fd) continue;
+    if (player_data[i].flags & 0x20) continue;  // gets the spawn at its own join instead
+    if (!isClientInPlay(player_data[i].client_fd)) continue;
     if (player_data[i].dimension == player->dimension) {
       sc_spawnEntityPlayer(player_data[i].client_fd, *player);
       sendPlayerMetadata(player_data[i].client_fd, player);
@@ -4686,6 +4808,37 @@ static void syncDimensionEntities(PlayerData *player, uint8_t old_dim) {
     );
     broadcastMobMetadata(player->client_fd, -2 - i);
   }
+}
+
+// Resyncs other clients after this player's position (and possibly
+// dimension) changed without any movement packets — death respawn and
+// bed respawns. Without this, observers keep a ghost of the player at
+// the old position: the range check in broadcastPlayerMovement drops
+// the tracking bit silently, so the ghost only corrects itself once the
+// player comes back into tracking range.
+void broadcastPlayerRespawned (PlayerData *player, uint8_t old_dim) {
+  if (player == NULL || player->client_fd == -1) return;
+  double x, y, z;
+  playerEntityPos(player, &x, &y, &z);
+  if (player->dimension != old_dim) {
+    // Dimension changed: remove the player from old-dimension observers,
+    // spawn them at the new position for new-dimension observers, and
+    // send the new dimension's entities to the respawning player.
+    syncDimensionEntities(player, old_dim);
+  } else {
+    for (int i = 0; i < MAX_PLAYERS; i++) {
+      if (player_data[i].client_fd == -1) continue;
+      if (player_data[i].client_fd == player->client_fd) continue;
+      if (player_data[i].flags & 0x20) continue;
+      if (!isClientInPlay(player_data[i].client_fd)) continue;
+      if (player_data[i].dimension != player->dimension) continue;
+      sc_teleportEntity(player_data[i].client_fd, player->client_fd, x, y, z,
+        player->yaw * 180.0f / 127.0f, player->pitch * 90.0f / 127.0f);
+    }
+  }
+  // Keep relative-move baselines aligned with the new position so later
+  // move_entity_pos deltas aren't applied on top of the old one.
+  notePlayerNetTeleport(player, x, y, z);
 }
 
 static uint8_t isNetherSpawnFloorBlock(uint16_t block) {
@@ -5996,13 +6149,13 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
             BlockChange *nb = (BlockChange *)realloc(block_changes, new_cap * sizeof(BlockChange));
             if (!nb) break;
             block_changes = nb;
-            for (int j = block_changes_capacity; j < new_cap; j++) block_changes[j].block = 0xFF;
+            for (int j = block_changes_capacity; j < new_cap; j++) block_changes[j].block = BLOCK_CHANGE_EMPTY;
             block_changes_capacity = new_cap;
           }
           #else
           if (i >= MAX_BLOCK_CHANGES) break;
           #endif
-          if (i < block_changes_count && block_changes[i].block != 0xFF) { last_real = i; continue; }
+          if (i < block_changes_count && block_changes[i].block != BLOCK_CHANGE_EMPTY) { last_real = i; continue; }
           if (i - last_real != slots_needed) continue;
           int base = last_real + 1;
           block_changes[base].x = x; block_changes[base].y = y; block_changes[base].z = z;
@@ -6087,13 +6240,13 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
             BlockChange *nb = (BlockChange *)realloc(block_changes, new_cap * sizeof(BlockChange));
             if (!nb) break;
             block_changes = nb;
-            for (int j = block_changes_capacity; j < new_cap; j++) block_changes[j].block = 0xFF;
+            for (int j = block_changes_capacity; j < new_cap; j++) block_changes[j].block = BLOCK_CHANGE_EMPTY;
             block_changes_capacity = new_cap;
           }
           #else
           if (i >= MAX_BLOCK_CHANGES) break;
           #endif
-          if (i < block_changes_count && block_changes[i].block != 0xFF) { last_real = i; continue; }
+          if (i < block_changes_count && block_changes[i].block != BLOCK_CHANGE_EMPTY) { last_real = i; continue; }
           if (i - last_real != slots_needed) continue;
           int base = last_real + 1;
           block_changes[base].x = x; block_changes[base].y = y; block_changes[base].z = z;
@@ -6148,7 +6301,7 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
       // Use the unified special block system to toggle the door
       // Door state is always stored at the lower half position
       short door_x = x;
-      uint8_t door_y = y;
+      int16_t door_y = y;
       short door_z = z;
 
       // Check if this is the upper half by looking for a door at y-1
@@ -6159,8 +6312,13 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
         door_y = y - 1;
       }
 
+      // The special block table is keyed by an 8-bit y, so entries above
+      // y=255 can't be stored there (doors at the world height limit).
+      // Visual updates below use the full 16-bit y.
       ensureGeneratedSpecialBlockState(door_x, door_y, door_z, player->dimension, getBlockAt2(door_x, door_y, door_z, player->dimension));
-      uint16_t state = special_block_get_state(door_x, door_y, door_z, player->dimension);
+      uint16_t state = (door_y >= 0 && door_y <= 255)
+        ? special_block_get_state(door_x, (uint8_t)door_y, door_z, player->dimension)
+        : 0;
       uint8_t open = door_get_open(state);
       uint8_t hinge = door_get_hinge(state);
       uint8_t direction = door_get_direction(state);
@@ -6168,23 +6326,26 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
       // Toggle open/closed
       open ^= 1;
       state = door_encode_state(open, hinge, direction);
-      special_block_set_state(door_x, door_y, door_z, player->dimension, target, state);
+      if (door_y >= 0 && door_y <= 255)
+        special_block_set_state(door_x, (uint8_t)door_y, door_z, player->dimension, target, state);
 
       // Also update upper half's state in the special block table
       // Use getBlockAt2 so village door upper halves are detected
-      uint16_t above = getBlockAt2(door_x, door_y + 1, door_z, player->dimension);
-      if (isDoorBlock(above)) {
-        special_block_set_state(door_x, door_y + 1, door_z, player->dimension, above, state);
+      if (door_y + 1 <= 255) {
+        uint16_t above = getBlockAt2(door_x, door_y + 1, door_z, player->dimension);
+        if (isDoorBlock(above)) {
+          special_block_set_state(door_x, (uint8_t)(door_y + 1), door_z, player->dimension, above, state);
+        }
       }
 
-      // Broadcast door update to all players
+      // Broadcast door update to all players. Both halves are always sent:
+      // a legacy door may have lost its upper block_changes entry, but the
+      // client still renders that half and must receive its new state.
       for (int j = 0; j < MAX_PLAYERS; j++) {
         if (player_data[j].client_fd == -1) continue;
         if (player_data[j].flags & 0x20) continue;
         sendDoorUpdate(player_data[j].client_fd, door_x, door_y, door_z, target, 0, open, direction, hinge);
-        if (isDoorBlock(above)) {
-          sendDoorUpdate(player_data[j].client_fd, door_x, door_y + 1, door_z, above, 1, open, direction, hinge);
-        }
+        sendDoorUpdate(player_data[j].client_fd, door_x, door_y + 1, door_z, target, 1, open, direction, hinge);
       }
       return;
     }
@@ -6517,8 +6678,8 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
       // makeBlockChange already set state for lower half, but we need to update it with direction
       // and set state for upper half
       uint16_t state = door_encode_state(0, 0, direction);  // closed, hinge left, direction
-      special_block_set_state(x, y, z, player->dimension, block, state);
-      special_block_set_state(x, y + 1, z, player->dimension, block, state);
+      if (y >= 0 && y <= 255) special_block_set_state(x, y, z, player->dimension, block, state);
+      if (y + 1 >= 0 && y + 1 <= 255) special_block_set_state(x, y + 1, z, player->dimension, block, state);
 
       // Send door updates with proper state to all players
       for (int j = 0; j < MAX_PLAYERS; j++) {
@@ -8902,9 +9063,15 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
 
       // Auto-respawn if doImmediateRespawn is enabled
       if (config.do_immediate_respawn) {
-        sc_respawn(player->client_fd, player->dimension);
+        uint8_t respawn_old_dim = player->dimension;
         resetPlayerData(player);
+        // Respawn packet must carry the post-reset dimension (bed respawns
+        // can land in another dimension than the death one).
+        sc_respawn(player->client_fd, player->dimension);
         spawnPlayer(player);
+        // Move the player's entity on every other client — otherwise they
+        // keep a ghost at the death position until tracking-range re-entry.
+        broadcastPlayerRespawned(player, respawn_old_dim);
       }
 
       // Prepare death message in recv_buffer
@@ -9246,6 +9413,19 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
 
 }
 
+// Blocks that explosions (TNT, fireballs, beds) never destroy.
+// Vanilla: bedrock, obsidian, crying obsidian, and ancient debris are
+// blast-proof, and explosions never remove fluids. The old guard in
+// doExplosion compared against literal id 7 ("skip air and bedrock"),
+// but bedrock is B_bedrock (168) since the palette expansion — id 7 is
+// B_water_6 — so TNT could break bedrock and obsidian.
+static uint8_t isExplosionProofBlock (uint16_t block) {
+  if (block == B_bedrock || block == B_obsidian ||
+      block == B_crying_obsidian || block == B_ancient_debris) return 1;
+  if (fluidBaseForBlock(block) != 0) return 1; // water/lava survive blasts
+  return 0;
+}
+
 // Creates an explosion that destroys blocks in a spherical radius
 void doExplosion (double x, double y, double z, float power, uint8_t dimension) {
   int radius = (int)ceilf(power);
@@ -9262,7 +9442,7 @@ void doExplosion (double x, double y, double z, float power, uint8_t dimension) 
         if (is_in_safe_area((short)bx, (short)bz, dimension)) continue;
 
         uint16_t block = getBlockAt2(bx, by, bz, dimension);
-        if (block != 0 && block != 7) { // skip air and bedrock
+        if (block != B_air && !isExplosionProofBlock(block)) {
           makeBlockChange((short)bx, (int16_t)by, (short)bz, 0, dimension);
         }
       }
@@ -9319,6 +9499,9 @@ void handleServerTick (int64_t time_since_last_tick) {
         player->flagval_16 ++;
         if (player->flagval_16 > (uint16_t)(3 * TICKS_PER_SECOND)) {
           handlePlayerJoin(player);
+          // Join deferred: client still in configuration. Skip the rest of
+          // the per-player update so no Play packets reach it this tick.
+          if (player->flags & 0x20) continue;
         } else continue;
       }
       if (player->position_lock_ticks > 0) {
@@ -10903,6 +11086,8 @@ void handleServerTick (int64_t time_since_last_tick) {
         for (int j = 0; j < MAX_PLAYERS; j++) {
           if (player_data[j].client_fd == -1) continue;
           if (player_data[j].client_fd == owner->client_fd) continue;
+          if (player_data[j].flags & 0x20) continue;  // still loading: a Play packet would disconnect it
+          if (!isClientInPlay(player_data[j].client_fd)) continue;
           sc_teleportEntity(
             player_data[j].client_fd, owner->client_fd,
             p->x, p->y, p->z,
@@ -10910,6 +11095,7 @@ void handleServerTick (int64_t time_since_last_tick) {
             owner->pitch * 360.0f / 256.0f
           );
         }
+        notePlayerNetTeleport(owner, p->x, p->y, p->z);
         // Apply fall damage (ender pearl damage bypasses armor)
         if (owner->health > 0) {
           hurtEntity(owner->client_fd, -1, D_ender_pearl, 2);
